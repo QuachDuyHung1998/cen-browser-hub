@@ -1,0 +1,8 @@
+#pragma once
+#include <sys/types.h>
+int cp_listen(const char *path);
+int cp_connect(const char *path);
+int cp_accept(int listener);
+int cp_read_all(int fd, void *buf, size_t len);
+int cp_write_all(int fd, const void *buf, size_t len);
+int cp_chrome_spawn(const char *path, char *const argv[], pid_t *pid, int *to_child, int *from_child);

@@ -1,0 +1,301 @@
+import Foundation
+import Network
+import Security
+import Core
+
+struct ProxyRequest {
+    let host: String
+    let port: Int
+    let tunnel: Bool
+    let header: Data
+
+    init(_ data: Data, authorization: String?) throws {
+        guard let text = String(data: data, encoding: .isoLatin1) else { throw Problem("Yêu cầu proxy không hợp lệ.") }
+        let lines = text.components(separatedBy: "\r\n")
+        let parts = (lines.first ?? "").split(separator: " ")
+        guard parts.count == 3, parts[2].hasPrefix("HTTP/1.") else { throw Problem("Yêu cầu HTTP không hợp lệ.") }
+        tunnel = parts[0] == "CONNECT"
+        let target = String(parts[1])
+        let url = URLComponents(string: tunnel ? "https://\(target)" : target)
+        guard let url, let host = url.host?.lowercased(), !host.isEmpty, url.user == nil, url.password == nil,
+              tunnel ? (url.path.isEmpty && url.query == nil && url.fragment == nil) : url.scheme?.lowercased() == "http",
+              (1...65535).contains(url.port ?? (tunnel ? 443 : 80)) else { throw Problem("Địa chỉ đích không hợp lệ.") }
+        self.host = host
+        self.port = url.port ?? (tunnel ? 443 : 80)
+        var headers = [String(lines[0])]
+        for line in lines.dropFirst() where !line.isEmpty {
+            guard let sep = line.firstIndex(of: ":"), !line.hasPrefix(" "), !line.hasPrefix("\t") else { throw Problem("Header không hợp lệ.") }
+            let key = line[..<sep].lowercased()
+            if ["proxy-authorization", "proxy-connection", "connection"].contains(key) { continue }
+            headers.append(line)
+        }
+        if let authorization { headers.append("Proxy-Authorization: Basic \(authorization)") }
+        if !tunnel { headers.append("Connection: close") }
+        header = (headers.joined(separator: "\r\n") + "\r\n\r\n").data(using: .isoLatin1)!
+    }
+}
+
+// State and all Network.framework callbacks are confined to the main dispatch queue.
+final class Relay {
+    static let probeHost = "api64.ipify.org"
+    let upstream: NWEndpoint.Host
+    let port: NWEndpoint.Port
+    let auth: String?
+    let transport: () -> NWParameters
+    private var listener: NWListener?
+    private var clients = [UUID: Flow]()
+    private(set) var probeTransfers = 0
+    private(set) var generation = 0
+    private(set) var open = false
+    private var verifyNextConnection = false
+    private var waiting: [(Bool) -> Void] = []
+    var onRecheck: (() -> Void)?
+    var onFault: ((String) -> Void)?
+    private var startup: CheckedContinuation<UInt16, Error>?
+
+    init(config: ProxyConfig, password: String?, tlsOptions: @escaping () -> NWProtocolTLS.Options = Relay.tlsOptions) {
+        upstream = NWEndpoint.Host(config.host)
+        port = NWEndpoint.Port(rawValue: UInt16(config.port))!
+        auth = config.username.isEmpty ? nil : Data("\(config.username):\(password ?? "")".utf8).base64EncodedString()
+        transport = {
+            let tcp = NWProtocolTCP.Options()
+            tcp.connectionTimeout = 12
+            tcp.enableKeepalive = true
+            tcp.keepaliveIdle = 15
+            tcp.keepaliveInterval = 5
+            tcp.keepaliveCount = 3
+            return NWParameters(tls: config.scheme == .https ? tlsOptions() : nil, tcp: tcp)
+        }
+    }
+
+    static func tlsOptions() -> NWProtocolTLS.Options {
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
+        sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
+        return tls
+    }
+
+    @MainActor func start() async throws -> UInt16 {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: params)
+        self.listener = listener
+        listener.newConnectionHandler = { [weak self] conn in
+            guard let self else { conn.cancel(); return }
+            let flow = Flow(client: conn, relay: self)
+            self.clients[flow.id] = flow
+            flow.start()
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            startup = continuation
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
+                guard let self else { return }
+                switch state {
+                case .ready:
+                    guard let port = listener?.port?.rawValue else { return }
+                    startup?.resume(returning: port)
+                    startup = nil
+                case .failed(let error):
+                    if let startup { startup.resume(throwing: error); self.startup = nil }
+                    else { fault("Cổng proxy nội bộ gặp lỗi.") }
+                case .cancelled:
+                    startup?.resume(throwing: Problem("Đã đóng cổng proxy."))
+                    startup = nil
+                default: break
+                }
+            }
+            listener.start(queue: .main)
+        }
+    }
+    func allow() {
+        open = true
+        verifyNextConnection = false
+        releaseWaiting(true)
+    }
+    func holdNew() {
+        open = false
+        releaseWaiting(false)
+    }
+    private func releaseWaiting(_ accepted: Bool) {
+        let work = waiting
+        waiting.removeAll()
+        for resume in work { resume(accepted) }
+    }
+    func endedByPeer() {
+        if open { verifyNextConnection = true }
+    }
+    func admit(probe: Bool, completion: @escaping (Bool) -> Void) {
+        if probe || (open && !verifyNextConnection) { completion(true); return }
+        guard open, waiting.count < 128 else { completion(false); return }
+        waiting.append(completion)
+        if waiting.count == 1 { onRecheck?() }
+    }
+    func resetProbe() {
+        for flow in Array(clients.values) where flow.isProbe { flow.finish() }
+    }
+    func recordProbe() { probeTransfers += 1 }
+    func remove(_ id: UUID) { clients[id] = nil }
+    func fault(_ reason: String) {
+        holdNew()
+        generation += 1
+        for flow in Array(clients.values) { flow.finish() }
+        onFault?(reason)
+    }
+    func stop() {
+        onFault = nil
+        fault("Đã đóng phiên.")
+        listener?.cancel()
+        listener = nil
+    }
+}
+
+private final class Flow {
+    let id = UUID()
+    let client: NWConnection
+    unowned let relay: Relay
+    var upstream: NWConnection?
+    var isProbe = false
+    var ended = false
+    private var timeout: DispatchWorkItem?
+    private var isTunnel = false
+    private var initial = Data()
+    private var recordedProbe = false
+    init(client: NWConnection, relay: Relay) { self.client = client; self.relay = relay }
+
+    func start() {
+        client.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready: readHeader(client, buffer: Data()) { [weak self] head, extra in self?.connect(head, extra) }
+            case .failed, .cancelled: finish()
+            default: break
+            }
+        }
+        client.start(queue: .main)
+    }
+    private func readHeader(_ conn: NWConnection, buffer: Data, done: @escaping (Data, Data) -> Void) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, eof, error in
+            guard let self, !ended else { return }
+            var accumulated = buffer
+            accumulated.append(data ?? Data())
+            if let boundary = accumulated.range(of: Data("\r\n\r\n".utf8)), boundary.lowerBound < 65536 {
+                done(Data(accumulated[..<boundary.lowerBound]), Data(accumulated[boundary.upperBound...]))
+            } else if accumulated.count > 65536 || eof || error != nil {
+                if conn === upstream && !isProbe { relay.fault("Mất kết nối đến proxy khi thiết lập đường truyền.") }
+                else { finish() }
+            } else { readHeader(conn, buffer: accumulated, done: done) }
+        }
+    }
+    private func reject(_ status: String) {
+        client.send(content: Data("HTTP/1.1 \(status)\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8), completion: .contentProcessed { [weak self] _ in self?.finish() })
+    }
+    private func connect(_ head: Data, _ extra: Data) {
+        guard let request = try? ProxyRequest(head, authorization: relay.auth) else { reject("400 Bad Request"); return }
+        isProbe = request.tunnel && request.host == Relay.probeHost && request.port == 443
+        relay.admit(probe: isProbe) { [weak self] accepted in
+            guard let self, !ended else { return }
+            if accepted { openUpstream(request, extra) } else { reject("503 Profile Locked") }
+        }
+    }
+    private func openUpstream(_ request: ProxyRequest, _ extra: Data) {
+        initial = extra
+        isTunnel = request.tunnel
+        let conn = NWConnection(host: relay.upstream, port: relay.port, using: relay.transport())
+        upstream = conn
+        let deadline = DispatchWorkItem { [weak self] in
+            guard let self, !ended else { return }
+            relay.fault("Proxy không trả lời đúng hạn.")
+        }
+        timeout = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: deadline)
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self, !ended else { return }
+            switch state {
+            case .ready:
+                timeout?.cancel()
+                conn.send(content: request.header, completion: .contentProcessed { [weak self] error in
+                    guard let self, !ended else { return }
+                    guard error == nil else { relay.fault("Không gửi được yêu cầu đến proxy."); return }
+                    if !isTunnel { forwardInitial() }
+                    if isTunnel {
+                        let replyTimeout = DispatchWorkItem { [weak self] in
+                            guard let self, !ended else { return }
+                            if isProbe { finish() } else { relay.fault("Proxy không phản hồi yêu cầu mở đường hầm.") }
+                        }
+                        timeout = replyTimeout
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: replyTimeout)
+                    }
+                    readHeader(conn, buffer: Data()) { [weak self] header, rest in self?.response(header, rest) }
+                })
+            case .waiting(let error), .failed(let error):
+                if case .tls = error {
+                    relay.fault("Bắt tay TLS với proxy thất bại. Nếu địa chỉ proxy bắt đầu bằng http://, chọn HTTP trong Sửa profile → Proxy. \(error.localizedDescription)")
+                } else {
+                    relay.fault("Không kết nối được với proxy. \(error.localizedDescription)")
+                }
+            default: break
+            }
+        }
+        conn.start(queue: .main)
+    }
+    private func response(_ head: Data, _ extra: Data) {
+        timeout?.cancel()
+        guard let upstream else { return }
+        let status = String(decoding: head.prefix(64), as: UTF8.self).split(separator: " ").dropFirst().first.flatMap { Int($0.prefix(3)) } ?? 0
+        if status == 407 { relay.fault("Proxy từ chối xác thực (407). Kiểm tra tài khoản, mật khẩu hoặc danh sách IP được phép."); return }
+        if isTunnel && !(200..<300).contains(status) { reject("502 Upstream CONNECT Failed"); return }
+        guard relay.open || isProbe else { finish(); return }
+        let response = isTunnel ? Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8) : head + Data("\r\n\r\n".utf8)
+        client.send(content: response + extra, completion: .contentProcessed { [weak self] error in
+            guard let self, !ended else { return }
+            guard error == nil else { finish(); return }
+            if isTunnel { forwardInitial() }
+            pump(from: upstream, to: client, fromProxy: true)
+        })
+    }
+    private func forwardInitial() {
+        guard let upstream else { return }
+        if initial.isEmpty { pump(from: client, to: upstream, fromProxy: false); return }
+        upstream.send(content: initial, completion: .contentProcessed { [weak self] error in
+            guard let self, !ended else { return }
+            if error != nil { relay.fault("Mất kết nối khi gửi đến proxy."); return }
+            pump(from: client, to: upstream, fromProxy: false)
+        })
+        initial.removeAll()
+    }
+    private func pump(from source: NWConnection, to destination: NWConnection, fromProxy: Bool) {
+        source.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, eof, error in
+            guard let self, !ended else { return }
+            if error != nil {
+                if fromProxy { relay.fault("Kết nối đến proxy bị gián đoạn. Hãy kiểm tra lại IP.") }
+                else { finish() }
+                return
+            }
+            func next() {
+                guard !self.ended else { return }
+                if eof {
+                    // Origins regularly close idle tunnels. Keep unrelated live transfers
+                    // intact, but verify the route before admitting a replacement connection.
+                    if fromProxy && !self.isProbe { self.relay.endedByPeer() }
+                    self.finish()
+                } else { self.pump(from: source, to: destination, fromProxy: fromProxy) }
+            }
+            guard let data, !data.isEmpty else { next(); return }
+            if fromProxy && isProbe && !recordedProbe { relay.recordProbe(); recordedProbe = true }
+            destination.send(content: data, completion: .contentProcessed { [weak self] error in
+                guard let self, !ended else { return }
+                if error != nil {
+                    if !fromProxy { relay.fault("Proxy đã ngắt khi đang gửi dữ liệu.") } else { finish() }
+                } else { next() }
+            })
+        }
+    }
+    func finish() {
+        guard !ended else { return }
+        ended = true
+        timeout?.cancel()
+        client.cancel()
+        upstream?.cancel()
+        relay.remove(id)
+    }
+}
