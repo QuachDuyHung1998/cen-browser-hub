@@ -3,8 +3,22 @@ import Darwin
 import Bridge
 
 public enum Paths {
-    public static let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("CenProxy")
-    public static let runtime = URL(fileURLWithPath: "/private/tmp/cenproxy-\(getuid())", isDirectory: true)
+    public static let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("CenProxy", isDirectory: true)
+    public static let legacySocket = "/private/tmp/cenproxy-\(getuid())/control.sock"
+    public static let runtime: URL = {
+        let preferred = root.appendingPathComponent("Run", isDirectory: true)
+        if preferred.appendingPathComponent("control.sock").path.utf8.count < 100 {
+            return preferred
+        }
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        if confstr(_CS_DARWIN_USER_CACHE_DIR, &buf, buf.count) > 0 {
+            let cache = URL(fileURLWithPath: String(cString: buf), isDirectory: true).appendingPathComponent("vn.cenproxy", isDirectory: true)
+            if cache.appendingPathComponent("control.sock").path.utf8.count < 100 {
+                return cache
+            }
+        }
+        return URL(fileURLWithPath: "/private/tmp/cenproxy-\(getuid())", isDirectory: true)
+    }()
     public static let socket = runtime.appendingPathComponent("control.sock").path
 
     public static func privateDirectory(_ url: URL) throws {
@@ -32,8 +46,8 @@ public enum LocalIPC {
         guard cp_write_all(fd, &size, 4) == 0,
               data.withUnsafeBytes({ cp_write_all(fd, $0.baseAddress, data.count) }) == 0 else { throw Problem("Không gửi được dữ liệu IPC.") }
     }
-    public static func call(_ request: Request) throws -> Reply {
-        let fd = cp_connect(Paths.socket)
+    public static func call(_ request: Request, socketPath: String = Paths.socket) throws -> Reply {
+        let fd = cp_connect(socketPath)
         guard fd >= 0 else { throw Problem("Chưa kết nối được với tiến trình nền.") }
         defer { Darwin.close(fd) }
         var timeout = timeval(tv_sec: 75, tv_usec: 0)

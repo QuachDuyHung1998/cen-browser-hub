@@ -6,8 +6,10 @@
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <string.h>
+#include <libproc.h>
 
 extern char **environ;
 
@@ -101,4 +103,11 @@ int cp_chrome_spawn(const char *path, char *const argv[], pid_t *pid, int *to_ch
     if (err) { close(inpipe[1]); close(outpipe[0]); }
     else { *to_child = inpipe[1]; *from_child = outpipe[0]; }
     return err;
+}
+
+int cp_is_chrome_process(pid_t pid) {
+    if (pid <= 0 || kill(pid, 0) != 0) return 0;
+    char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
+    if (proc_pidpath(pid, path, sizeof(path)) <= 0) return 1;
+    return strstr(path, "Chrome") != NULL || strstr(path, "Chromium") != NULL;
 }

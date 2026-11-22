@@ -15,6 +15,11 @@ import Bridge
             let controller = Coordinator(storage: try Storage())
             let socket = cp_listen(Paths.socket)
             guard socket >= 0 else { throw Problem("Không tạo được cổng điều khiển nội bộ.") }
+            controller.onShutdown = {
+                Darwin.close(socket)
+                _ = unlink(Paths.socket)
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) { exit(0) }
+            }
             DispatchQueue.global(qos: .userInitiated).async {
                 while true {
                     let fd = cp_accept(socket)

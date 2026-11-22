@@ -10,6 +10,7 @@ struct Editor: View {
     let onSaved: () -> Void
     @State private var p: Profile
     @State private var password = ""
+    @State private var quickProxy = ""
     @State private var error = ""
     @State private var saving = false
     @State private var tab = 0
@@ -36,9 +37,19 @@ struct Editor: View {
                     if isNew { Button("Tiếp tục đến proxy") { tab = 1 } }
                 } else if tab == 1 {
                     Section {
+                        HStack {
+                            TextField("Dán nhanh", text: $quickProxy, prompt: Text("host:port:user:pass hoặc http://user:pass@host:port"))
+                                .onSubmit { applyQuickProxy() }
+                            Button("Điền") { applyQuickProxy() }
+                                .disabled(quickProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    } header: {
+                        Text("Điền nhanh chuỗi proxy")
+                    }
+                    Section {
                         Picker("Giao thức", selection: $p.proxy.scheme) {
-                            Text("HTTPS").tag(ProxyScheme.https)
                             Text("HTTP").tag(ProxyScheme.http)
+                            Text("HTTPS").tag(ProxyScheme.https)
                         }.pickerStyle(.segmented)
                         TextField("Máy chủ", text: $p.proxy.host, prompt: Text("proxy.example.com"))
                         TextField("Cổng", value: $p.proxy.port, format: .number.grouping(.never))
@@ -51,7 +62,9 @@ struct Editor: View {
                         Text("Kết nối tới proxy")
                     } footer: {
                         if p.proxy.scheme == .http {
-                            Text("Proxy HTTP gửi thông tin xác thực tới proxy qua kết nối chưa mã hóa. Các trang HTTPS vẫn dùng TLS.")
+                            Text("Phổ biến nhất (http://). Các trang HTTPS vẫn được mã hóa TLS đầu-cuối; xác thực Basic gửi qua kết nối HTTP tới proxy.")
+                        } else {
+                            Text("Chỉ chọn HTTPS khi nhà cung cấp cấp proxy bọc TLS (https://).")
                         }
                     }
                     Section {
@@ -79,16 +92,49 @@ struct Editor: View {
             HStack {
                 Spacer()
                 Button("Hủy") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Lưu") { save(open: false) }
-                if isNew { Button("Lưu và kiểm tra IP") { save(open: true) }.buttonStyle(.borderedProminent).tint(accent) }
+                if isNew {
+                    Button("Lưu") { save(open: false) }
+                    Button("Lưu và kiểm tra IP") { save(open: true) }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent).tint(accent)
+                } else {
+                    Button("Lưu") { save(open: false) }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent).tint(accent)
+                }
             }.disabled(saving)
         }
-        .padding(22).frame(width: 580, height: 480)
-        .onChange(of: p.proxy.host) { _, _ in clearOldPin() }
-        .onChange(of: p.proxy.port) { _, _ in clearOldPin() }
-        .onChange(of: p.proxy.username) { _, _ in clearOldPin() }
+        .padding(22).frame(width: 590, height: 530)
+        .onChange(of: p.proxy.scheme) { _, _ in syncPinAfterProxyEdit() }
+        .onChange(of: p.proxy.host) { _, _ in syncPinAfterProxyEdit() }
+        .onChange(of: p.proxy.port) { _, _ in syncPinAfterProxyEdit() }
+        .onChange(of: p.proxy.username) { _, _ in syncPinAfterProxyEdit() }
     }
-    private func clearOldPin() { if p.pinnedIP == initial.pinnedIP { p.pinnedIP = "" } }
+    private func syncPinAfterProxyEdit() {
+        let sameEndpoint = p.proxy.scheme == initial.proxy.scheme &&
+            p.proxy.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == initial.proxy.host &&
+            p.proxy.port == initial.proxy.port &&
+            p.proxy.username == initial.proxy.username
+        if sameEndpoint {
+            if p.pinnedIP.isEmpty { p.pinnedIP = initial.pinnedIP }
+        } else if p.pinnedIP == initial.pinnedIP {
+            p.pinnedIP = ""
+        }
+    }
+    private func applyQuickProxy() {
+        do {
+            let remember = p.proxy.remember
+            let parsed = try ProxyConfig.parse(quickProxy)
+            p.proxy = parsed.config
+            p.proxy.remember = parsed.config.username.isEmpty ? false : remember
+            password = parsed.password ?? ""
+            quickProxy = ""
+            error = ""
+            syncPinAfterProxyEdit()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
     private func folder(_ label: String, path: Binding<String>, placeholder: String) -> some View {
         HStack {
             TextField(label, text: path, prompt: Text(placeholder))
@@ -105,8 +151,19 @@ struct Editor: View {
         saving = true
         Task {
             defer { saving = false }
-            do { try p.validate(); try await model.save(p, password: password.isEmpty ? nil : password, openAfter: open); onSaved() }
-            catch { self.error = error.localizedDescription }
+            do {
+                if !quickProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && p.proxy.host.isEmpty {
+                    let remember = p.proxy.remember
+                    let parsed = try ProxyConfig.parse(quickProxy)
+                    p.proxy = parsed.config
+                    p.proxy.remember = parsed.config.username.isEmpty ? false : remember
+                    if password.isEmpty { password = parsed.password ?? "" }
+                    quickProxy = ""
+                }
+                try p.validate()
+                try await model.save(p, password: password.isEmpty ? nil : password, openAfter: open)
+                onSaved()
+            } catch { self.error = error.localizedDescription }
         }
     }
 }

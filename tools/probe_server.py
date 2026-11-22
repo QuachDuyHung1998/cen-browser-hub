@@ -45,6 +45,13 @@ el('start').onclick = async () => {
 </script></html>"""
 
 
+class ProbeServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -91,10 +98,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not data:
                     break
                 received += len(data)
+        except (ConnectionError, TimeoutError, ssl.SSLError, OSError):
+            pass
         finally:
             self.event("upload", bytes=received, expected=length, **details)
         if received == length:
-            self.reply(json.dumps(dict(ip=self.client_address[0], bytes=received)).encode(), "application/json")
+            try:
+                self.reply(json.dumps(dict(ip=self.client_address[0], bytes=received)).encode(), "application/json")
+            except (ConnectionError, ssl.SSLError, OSError):
+                pass
 
 
 if __name__ == "__main__":
@@ -103,7 +115,7 @@ if __name__ == "__main__":
     parser.add_argument("--key", required=True)
     parser.add_argument("--port", type=int, default=8443)
     args = parser.parse_args()
-    server = ThreadingHTTPServer(("0.0.0.0", args.port), Handler)
+    server = ProbeServer(("0.0.0.0", args.port), Handler)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(args.cert, args.key)
     server.socket = tls.wrap_socket(server.socket, server_side=True)

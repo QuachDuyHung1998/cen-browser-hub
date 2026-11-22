@@ -3,6 +3,12 @@ import Network
 import Security
 import Core
 
+struct ProbeEndpoint: Sendable {
+    let host: String
+    let path: String
+    let json: Bool
+}
+
 struct ProxyRequest {
     let host: String
     let port: Int
@@ -26,7 +32,7 @@ struct ProxyRequest {
         for line in lines.dropFirst() where !line.isEmpty {
             guard let sep = line.firstIndex(of: ":"), !line.hasPrefix(" "), !line.hasPrefix("\t") else { throw Problem("Header không hợp lệ.") }
             let key = line[..<sep].lowercased()
-            if ["proxy-authorization", "proxy-connection", "connection"].contains(key) { continue }
+            if ["proxy-authorization", "proxy-connection", "connection", "keep-alive"].contains(key) { continue }
             headers.append(line)
         }
         if let authorization { headers.append("Proxy-Authorization: Basic \(authorization)") }
@@ -37,10 +43,55 @@ struct ProxyRequest {
 
 // State and all Network.framework callbacks are confined to the main dispatch queue.
 final class Relay {
-    static let probeHost = "api64.ipify.org"
+    static let defaultProbeEndpoints: [ProbeEndpoint] = [
+        ProbeEndpoint(host: "api64.ipify.org", path: "/?format=json", json: true),
+        ProbeEndpoint(host: "api.ipify.org", path: "/?format=json", json: true),
+        ProbeEndpoint(host: "checkip.amazonaws.com", path: "/", json: false),
+        ProbeEndpoint(host: "icanhazip.com", path: "/", json: false)
+    ]
+    static let probeHosts = Set(defaultProbeEndpoints.map(\.host))
+
+    static func orderedProbes(preferredIP: String) -> [ProbeEndpoint] {
+        guard !preferredIP.isEmpty else { return defaultProbeEndpoints }
+        if preferredIP.contains(":") {
+            return defaultProbeEndpoints.sorted { a, b in
+                let a6 = a.host == "api64.ipify.org" || a.host == "icanhazip.com"
+                let b6 = b.host == "api64.ipify.org" || b.host == "icanhazip.com"
+                return a6 && !b6
+            }
+        } else {
+            return defaultProbeEndpoints.sorted { a, b in
+                let a4 = a.host == "api.ipify.org" || a.host == "checkip.amazonaws.com"
+                let b4 = b.host == "api.ipify.org" || b.host == "checkip.amazonaws.com"
+                return a4 && !b4
+            }
+        }
+    }
+
+    static func closingResponseHeader(_ head: Data) -> Data {
+        guard let text = String(data: head, encoding: .isoLatin1) else {
+            return head + Data("\r\n\r\n".utf8)
+        }
+        let lines = text.components(separatedBy: "\r\n")
+        guard let statusLine = lines.first, !statusLine.isEmpty else {
+            return head + Data("\r\n\r\n".utf8)
+        }
+        var headers = [statusLine]
+        for line in lines.dropFirst() where !line.isEmpty {
+            if let sep = line.firstIndex(of: ":") {
+                let key = line[..<sep].trimmingCharacters(in: .whitespaces).lowercased()
+                if ["connection", "proxy-connection", "keep-alive"].contains(key) { continue }
+            }
+            headers.append(line)
+        }
+        headers.append("Connection: close")
+        return (headers.joined(separator: "\r\n") + "\r\n\r\n").data(using: .isoLatin1)!
+    }
+
     let upstream: NWEndpoint.Host
     let port: NWEndpoint.Port
     let auth: String?
+    let recheckCooldown: TimeInterval
     let transport: () -> NWParameters
     private var listener: NWListener?
     private var clients = [UUID: Flow]()
@@ -48,15 +99,17 @@ final class Relay {
     private(set) var generation = 0
     private(set) var open = false
     private var verifyNextConnection = false
+    private var lastVerifiedAt = Date.distantPast
     private var waiting: [(Bool) -> Void] = []
     var onRecheck: (() -> Void)?
     var onFault: ((String) -> Void)?
     private var startup: CheckedContinuation<UInt16, Error>?
 
-    init(config: ProxyConfig, password: String?, tlsOptions: @escaping () -> NWProtocolTLS.Options = Relay.tlsOptions) {
+    init(config: ProxyConfig, password: String?, recheckCooldown: TimeInterval = 45, tlsOptions: @escaping () -> NWProtocolTLS.Options = Relay.tlsOptions) {
         upstream = NWEndpoint.Host(config.host)
         port = NWEndpoint.Port(rawValue: UInt16(config.port))!
         auth = config.username.isEmpty ? nil : Data("\(config.username):\(password ?? "")".utf8).base64EncodedString()
+        self.recheckCooldown = recheckCooldown
         transport = {
             let tcp = NWProtocolTCP.Options()
             tcp.connectionTimeout = 12
@@ -110,6 +163,7 @@ final class Relay {
     func allow() {
         open = true
         verifyNextConnection = false
+        lastVerifiedAt = Date()
         releaseWaiting(true)
     }
     func holdNew() {
@@ -122,7 +176,10 @@ final class Relay {
         for resume in work { resume(accepted) }
     }
     func endedByPeer() {
-        if open { verifyNextConnection = true }
+        guard open else { return }
+        if Date().timeIntervalSince(lastVerifiedAt) >= recheckCooldown {
+            verifyNextConnection = true
+        }
     }
     func admit(probe: Bool, completion: @escaping (Bool) -> Void) {
         if probe || (open && !verifyNextConnection) { completion(true); return }
@@ -191,7 +248,7 @@ private final class Flow {
     }
     private func connect(_ head: Data, _ extra: Data) {
         guard let request = try? ProxyRequest(head, authorization: relay.auth) else { reject("400 Bad Request"); return }
-        isProbe = request.tunnel && request.host == Relay.probeHost && request.port == 443
+        isProbe = request.tunnel && Relay.probeHosts.contains(request.host) && request.port == 443
         relay.admit(probe: isProbe) { [weak self] accepted in
             guard let self, !ended else { return }
             if accepted { openUpstream(request, extra) } else { reject("503 Profile Locked") }
@@ -216,15 +273,15 @@ private final class Flow {
                 conn.send(content: request.header, completion: .contentProcessed { [weak self] error in
                     guard let self, !ended else { return }
                     guard error == nil else { relay.fault("Không gửi được yêu cầu đến proxy."); return }
-                    if !isTunnel { forwardInitial() }
-                    if isTunnel {
-                        let replyTimeout = DispatchWorkItem { [weak self] in
-                            guard let self, !ended else { return }
-                            if isProbe { finish() } else { relay.fault("Proxy không phản hồi yêu cầu mở đường hầm.") }
-                        }
-                        timeout = replyTimeout
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: replyTimeout)
+                    let waitSeconds: Double = isTunnel ? 15 : 30
+                    let replyTimeout = DispatchWorkItem { [weak self] in
+                        guard let self, !ended else { return }
+                        if isProbe { finish() }
+                        else { relay.fault(isTunnel ? "Proxy không phản hồi yêu cầu mở đường hầm." : "Proxy không phản hồi yêu cầu HTTP đúng hạn.") }
                     }
+                    timeout = replyTimeout
+                    DispatchQueue.main.asyncAfter(deadline: .now() + waitSeconds, execute: replyTimeout)
+                    if !isTunnel { forwardInitial() }
                     readHeader(conn, buffer: Data()) { [weak self] header, rest in self?.response(header, rest) }
                 })
             case .waiting(let error), .failed(let error):
@@ -245,7 +302,7 @@ private final class Flow {
         if status == 407 { relay.fault("Proxy từ chối xác thực (407). Kiểm tra tài khoản, mật khẩu hoặc danh sách IP được phép."); return }
         if isTunnel && !(200..<300).contains(status) { reject("502 Upstream CONNECT Failed"); return }
         guard relay.open || isProbe else { finish(); return }
-        let response = isTunnel ? Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8) : head + Data("\r\n\r\n".utf8)
+        let response = isTunnel ? Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8) : Relay.closingResponseHeader(head)
         client.send(content: response + extra, completion: .contentProcessed { [weak self] error in
             guard let self, !ended else { return }
             guard error == nil else { finish(); return }
@@ -275,8 +332,8 @@ private final class Flow {
                 guard !self.ended else { return }
                 if eof {
                     // Origins regularly close idle tunnels. Keep unrelated live transfers
-                    // intact, but verify the route before admitting a replacement connection.
-                    if fromProxy && !self.isProbe { self.relay.endedByPeer() }
+                    // intact, and periodically verify the route before admitting replacements.
+                    if fromProxy && self.isTunnel && !self.isProbe { self.relay.endedByPeer() }
                     self.finish()
                 } else { self.pump(from: source, to: destination, fromProxy: fromProxy) }
             }

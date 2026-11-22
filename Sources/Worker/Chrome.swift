@@ -94,6 +94,9 @@ import Core
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
                 if self?.exited == false { kill(process, SIGTERM) }
             }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 7) { [weak self] in
+                if self?.exited == false { kill(process, SIGKILL) }
+            }
         }
     }
     func newTab(_ url: String, background: Bool) async throws -> String {
@@ -128,46 +131,88 @@ import Core
         _ = try? await call("Target.detachFromTarget", ["sessionId": session])
     }
 
-    func measureIP(relay: Relay) async throws -> String {
-        relay.resetProbe()
-        let transfers = relay.probeTransfers
+    func measureIP(relay: Relay, preferredIP: String = "") async throws -> String {
+        let endpoints = Relay.orderedProbes(preferredIP: preferredIP)
+        let startEpoch = relay.generation
         let target = try await newTab("about:blank", background: true)
         do {
             let session = try await attach(target)
             try await call("Network.enable", session: session)
             try await call("Network.setCacheDisabled", ["cacheDisabled": true], session: session)
             try await call("Network.setBypassServiceWorker", ["bypass": true], session: session)
-            let url = "https://\(Relay.probeHost)/?format=json&check=\(UUID().uuidString)"
-            let nav = try await call("Page.navigate", ["url": url], session: session, timeout: 16)
-            guard nav["errorText"] == nil else { throw Problem("Dịch vụ đo IP không truy cập được qua proxy.") }
-            let script = "location.href === '\(url)' && document.readyState === 'complete' ? (document.querySelector('pre')?.textContent ?? document.body.innerText).slice(0, 256) : null"
-            let deadline = Date().addingTimeInterval(10)
-            while Date() < deadline {
-                let value = try await call("Runtime.evaluate", ["expression": script, "returnByValue": true], session: session)
-                if let body = (value["result"] as? Object)?["value"] as? String {
-                    guard let json = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: String],
-                          let raw = json["ip"], let ip = canonicalIP(raw) else { throw Problem("Dịch vụ đo IP trả về dữ liệu không hợp lệ.") }
-                    guard relay.probeTransfers > transfers else { throw Problem("Không xác nhận được tab đã đi qua cổng proxy của profile.") }
-                    _ = try? await call("Target.closeTarget", ["targetId": target])
+
+            var lastError: Error = Problem("Dịch vụ đo IP không truy cập được qua proxy.")
+            for endpoint in endpoints {
+                guard relay.generation == startEpoch, !disconnected else { break }
+                do {
+                    let ip = try await probeOnce(endpoint, session: session, relay: relay, epoch: startEpoch)
+                    _ = try? await call("Target.closeTarget", ["targetId": target], timeout: 3)
                     return ip
+                } catch {
+                    lastError = error
+                    if relay.generation != startEpoch || disconnected { break }
                 }
-                try await Task.sleep(nanoseconds: 120_000_000)
             }
-            throw Problem("Dịch vụ đo IP hết thời gian chờ.")
+            _ = try? await call("Target.closeTarget", ["targetId": target], timeout: 3)
+            throw lastError
         } catch {
-            _ = try? await call("Target.closeTarget", ["targetId": target])
+            _ = try? await call("Target.closeTarget", ["targetId": target], timeout: 3)
             throw error
         }
+    }
+
+    private func probeOnce(_ endpoint: ProbeEndpoint, session: String, relay: Relay, epoch: Int) async throws -> String {
+        relay.resetProbe()
+        let transfers = relay.probeTransfers
+        let sep = endpoint.path.contains("?") ? "&" : "?"
+        let url = "https://\(endpoint.host)\(endpoint.path)\(sep)check=\(UUID().uuidString)"
+        let nav = try await call("Page.navigate", ["url": url], session: session, timeout: 12)
+        guard nav["errorText"] == nil else { throw Problem("Dịch vụ đo IP không truy cập được qua proxy.") }
+        let script = "location.href === '\(url)' && document.readyState === 'complete' ? (document.querySelector('pre')?.textContent ?? document.body?.innerText ?? '').slice(0, 256) : null"
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline {
+            guard relay.generation == epoch else { throw Problem("Đường truyền proxy gặp sự cố trong lúc đo IP.") }
+            let value = try await call("Runtime.evaluate", ["expression": script, "returnByValue": true], session: session)
+            if let body = (value["result"] as? Object)?["value"] as? String {
+                let rawCandidate: String?
+                if endpoint.json {
+                    let json = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any]
+                    rawCandidate = json?["ip"] as? String
+                } else {
+                    rawCandidate = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                guard let raw = rawCandidate, let ip = canonicalIP(raw) else {
+                    throw Problem("Dịch vụ đo IP trả về dữ liệu không hợp lệ.")
+                }
+                guard relay.probeTransfers > transfers else {
+                    throw Problem("Không xác nhận được tab đã đi qua cổng proxy của profile.")
+                }
+                return ip
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        throw Problem("Dịch vụ đo IP hết thời gian chờ.")
     }
 }
 
 enum ChromeLaunch {
     static func arguments(profile: Profile, dir: URL, port: UInt16) -> [String] {
-        ["--user-data-dir=\(dir.path)", "--proxy-server=http://127.0.0.1:\(port)",
-         "--proxy-bypass-list=<-loopback>", "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-         "--disable-sync", "--disable-background-mode", "--disable-background-networking", "--no-first-run",
-         "--no-default-browser-check", "--remote-debugging-pipe", "--window-size=\(profile.width),\(profile.height)",
-         "--window-position=\(profile.x),\(profile.y)", "about:blank"]
+        ["--user-data-dir=\(dir.path)",
+         "--proxy-server=http://127.0.0.1:\(port)",
+         "--proxy-bypass-list=<-loopback>",
+         "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+         "--disable-quic",
+         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+         "--disable-sync",
+         "--disable-background-mode",
+         "--disable-background-networking",
+         "--no-first-run",
+         "--no-default-browser-check",
+         "--remote-debugging-pipe",
+         "--lang=\(profile.language)",
+         "--window-size=\(profile.width),\(profile.height)",
+         "--window-position=\(profile.x),\(profile.y)",
+         "about:blank"]
     }
     static func binary() throws -> String {
         let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome")
@@ -180,12 +225,13 @@ enum ChromeLaunch {
     static func prepare(_ p: Profile, root: URL = Paths.root, downloadsRoot: URL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]) throws -> URL {
         let dir = root.appendingPathComponent("Profiles/\(p.id.uuidString)")
         let fm = FileManager.default
-        if (try? fm.destinationOfSymbolicLink(atPath: dir.appendingPathComponent("SingletonLock").path)) != nil {
-            // Chrome owns stale-lock recovery. Never edit its preferences while it may be running.
-            let target = try fm.destinationOfSymbolicLink(atPath: dir.appendingPathComponent("SingletonLock").path)
-            if let last = target.split(separator: "-").last, let pid = Int32(last), kill(pid, 0) == 0 {
-                throw Problem("Thư mục profile đang được Chrome sử dụng. Hãy đóng đúng phiên đó rồi thử lại.")
-            }
+        let lockPath = dir.appendingPathComponent("SingletonLock").path
+        if let target = try? fm.destinationOfSymbolicLink(atPath: lockPath),
+           let dash = target.lastIndex(of: "-"),
+           let pid = Int32(target[target.index(after: dash)...]),
+           cp_is_chrome_process(pid) != 0 {
+            // Chrome owns stale-lock recovery. Never edit its preferences while it is running.
+            throw Problem("Thư mục profile đang được Chrome sử dụng. Hãy đóng đúng phiên đó rồi thử lại.")
         }
         let sub = dir.appendingPathComponent("Default")
         try Paths.privateDirectory(sub)
@@ -204,10 +250,24 @@ enum ChromeLaunch {
         }
         set("intl", "selected_languages", p.language)
         set("intl", "accept_languages", p.language)
+        set("webrtc", "ip_handling_policy", "disable_non_proxied_udp")
+        set("dns_prefetching", "enabled", false)
         set("download", "default_directory", downloads.path)
         set("download", "prompt_for_download", false)
         set("session", "restore_on_startup", 5)
         try JSONSerialization.data(withJSONObject: obj).write(to: prefs, options: .atomic)
         return dir
+    }
+
+    static func removeData(for id: UUID, root: URL = Paths.root, downloadsRoot: URL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]) throws {
+        let fm = FileManager.default
+        let dir = root.appendingPathComponent("Profiles/\(id.uuidString)")
+        if fm.fileExists(atPath: dir.path) {
+            try fm.removeItem(at: dir)
+        }
+        let defaultDownloads = downloadsRoot.appendingPathComponent("CenProxy/\(id.uuidString)")
+        if let items = try? fm.contentsOfDirectory(atPath: defaultDownloads.path), items.isEmpty {
+            try? fm.removeItem(at: defaultDownloads)
+        }
     }
 }

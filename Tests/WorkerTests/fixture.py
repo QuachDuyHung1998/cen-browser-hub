@@ -33,9 +33,20 @@ class Origin(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if 'api64.ipify.org' in self.headers.get('Host', ''):
+        host = self.headers.get('Host', '')
+        if 'api.ipify.org' in host and (root / ('failPrimary' + self.server.label)).exists():
+            self.send_error(503)
+            return
+        if 'ipify.org' in host:
             data = (root / ('ip' + self.server.label)).read_bytes()
             self.respond(data, 'application/json')
+        elif 'checkip.amazonaws.com' in host:
+            raw = (root / ('ip' + self.server.label)).read_text()
+            try:
+                ip = json.loads(raw)['ip'] + '\n'
+            except Exception:
+                ip = raw
+            self.respond(ip.encode(), 'text/plain')
         else:
             with (root / 'requests').open('a') as f:
                 print(self.server.label, self.command, self.path, file=f)
@@ -81,7 +92,7 @@ class Gateway(socketserver.BaseRequestHandler):
             if b'Proxy-Authorization: Basic ' + base64.b64encode(b'tester:secret') not in header:
                 client.sendall(b'HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n')
                 return
-            if host not in (b'api64.ipify.org', b'web.cen.invalid', b'studio.youtube.com'):
+            if host not in (b'api64.ipify.org', b'api.ipify.org', b'checkip.amazonaws.com', b'web.cen.invalid'):
                 client.sendall(b'HTTP/1.1 403 Test Fixture\r\nContent-Length: 0\r\n\r\n')
                 return
             with socket.create_connection(('127.0.0.1', self.server.origin)) as remote:
@@ -118,6 +129,8 @@ for label, ip in [('A', '192.0.2.1'), ('B', '192.0.2.2')]:
     proxy.label = label
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
     ports.append(proxy.server_address[1])
+
+
 class Canary(socketserver.BaseRequestHandler):
     def handle(self):
         (root / "direct-access").touch()

@@ -1,6 +1,8 @@
 import Foundation
 import Darwin
 
+public let currentWorkerVersion = 3
+
 public struct Problem: LocalizedError {
     public let errorDescription: String?
     public init(_ message: String) { errorDescription = message }
@@ -23,9 +25,9 @@ public enum Phase: String, Sendable, Codable {
 public enum ProxyScheme: String, Sendable, Codable { case https, http }
 
 public struct ProxyConfig: Sendable, Codable, Equatable {
-    public var scheme = ProxyScheme.https
+    public var scheme = ProxyScheme.http
     public var host = ""
-    public var port = 443
+    public var port = 8080
     public var username = ""
     public var remember = false
     public init() {}
@@ -38,6 +40,85 @@ public struct ProxyConfig: Sendable, Codable, Equatable {
         port = try fields.decode(Int.self, forKey: .port)
         username = try fields.decode(String.self, forKey: .username)
         remember = try fields.decode(Bool.self, forKey: .remember)
+    }
+
+    public static func parse(_ raw: String) throws -> (config: ProxyConfig, password: String?) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw Problem("Nhập chuỗi proxy cần điền.") }
+        let lower = text.lowercased()
+        if lower.hasPrefix("socks") {
+            throw Problem("Cen Proxy chỉ hỗ trợ giao thức proxy HTTP hoặc HTTPS (không hỗ trợ SOCKS).")
+        }
+        var config = ProxyConfig()
+        var password: String?
+
+        if lower.contains("://") || text.contains("@") {
+            let normalized = lower.contains("://") ? text : "http://\(text)"
+            guard let comp = URLComponents(string: normalized),
+                  let rawScheme = comp.scheme?.lowercased(),
+                  let parsedScheme = ProxyScheme(rawValue: rawScheme),
+                  let rawHost = comp.host, !rawHost.isEmpty,
+                  let parsedPort = comp.port, (1...65535).contains(parsedPort),
+                  comp.path.isEmpty || comp.path == "/",
+                  comp.query == nil, comp.fragment == nil else {
+                throw Problem("Định dạng proxy không hợp lệ. Ví dụ: host:port:user:pass hoặc http://user:pass@host:port")
+            }
+            config.scheme = parsedScheme
+            config.host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+            config.port = parsedPort
+            if let user = comp.user, !user.isEmpty {
+                guard !user.contains(":"), !user.contains(where: \.isNewline) else {
+                    throw Problem("Tên đăng nhập proxy không hợp lệ.")
+                }
+                config.username = user
+                password = comp.password ?? ""
+            }
+        } else if text.hasPrefix("[") {
+            guard let closeIdx = text.firstIndex(of: "]") else {
+                throw Problem("Địa chỉ IPv6 proxy thiếu dấu đóng ngoặc vuông ].")
+            }
+            let rawHost = String(text[text.index(after: text.startIndex)..<closeIdx])
+            let remainder = text[text.index(after: closeIdx)...]
+            guard remainder.first == ":" else {
+                throw Problem("Thiếu cổng sau địa chỉ IPv6. Ví dụ: [2001:db8::1]:8080")
+            }
+            let parts = remainder.dropFirst().split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+            guard let parsedPort = Int(parts[0]), (1...65535).contains(parsedPort), parts.count == 1 || parts.count == 3 else {
+                throw Problem("Định dạng proxy IPv6 không hợp lệ. Ví dụ: [2001:db8::1]:8080:user:pass")
+            }
+            config.scheme = .http
+            config.host = rawHost.lowercased()
+            config.port = parsedPort
+            if parts.count == 3 {
+                guard !parts[1].isEmpty else { throw Problem("Tên đăng nhập proxy không được để trống.") }
+                config.username = parts[1]
+                password = parts[2]
+            }
+        } else {
+            let parts = text.split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
+            guard (parts.count == 2 || parts.count == 4),
+                  !parts[0].isEmpty,
+                  let parsedPort = Int(parts[1]), (1...65535).contains(parsedPort) else {
+                throw Problem("Định dạng proxy không hợp lệ. Hỗ trợ host:port, host:port:user:pass hoặc http://user:pass@host:port")
+            }
+            config.scheme = .http
+            config.host = parts[0].lowercased()
+            config.port = parsedPort
+            if parts.count == 4 {
+                guard !parts[2].isEmpty, !parts[2].contains(where: \.isNewline) else {
+                    throw Problem("Tên đăng nhập proxy không hợp lệ.")
+                }
+                config.username = parts[2]
+                password = parts[3]
+            }
+        }
+
+        let validHost = canonicalIP(config.host) != nil || config.host.range(
+            of: #"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"#,
+            options: .regularExpression
+        ) != nil
+        guard validHost else { throw Problem("Tên máy chủ hoặc IP của proxy không hợp lệ.") }
+        return (config, password)
     }
 }
 
@@ -58,17 +139,15 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
     public var height = 800
     public var x = 40
     public var y = 48
-    public var email = ""
-    public var channelID = ""
-    public var mediaFolder = ""
     public var revision = UUID()
     public init() {}
 
-    public var studio: String? { channelID.isEmpty ? nil : "https://studio.youtube.com/channel/\(channelID)" }
     public var urls: [String] {
         pages.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
-    public var tagList: [String] { tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } }
+    public var tagList: [String] {
+        tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
     public func duplicate() -> Profile {
         var copy = Profile()
         copy.name = "\(name) · bản sao"
@@ -104,8 +183,35 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
             return ["http", "https"].contains(u.scheme?.lowercased() ?? "") && !host.isEmpty && u.user == nil && u.password == nil
         }) else { throw Problem("Mỗi trang mở đầu cần một URL http hoặc https hợp lệ trên một dòng.") }
         guard (320...16000).contains(width), (240...16000).contains(height) else { throw Problem("Kiểm tra lại kích thước cửa sổ.") }
-        guard downloads.isEmpty || downloads.hasPrefix("/"), mediaFolder.isEmpty || mediaFolder.hasPrefix("/") else { throw Problem("Hãy chọn thư mục bằng đường dẫn tuyệt đối.") }
-        guard channelID.isEmpty || channelID.range(of: #"^UC[A-Za-z0-9_-]{22}$"#, options: .regularExpression) != nil else { throw Problem("Channel ID cần bắt đầu bằng UC và có 24 ký tự.") }
+        guard downloads.isEmpty || downloads.hasPrefix("/") else { throw Problem("Hãy chọn thư mục bằng đường dẫn tuyệt đối.") }
+    }
+}
+
+public struct ProfileBackup: Sendable, Codable {
+    public var version = 1
+    public var exportedAt = Date()
+    public var profiles: [Profile]
+    public init(profiles: [Profile]) {
+        self.profiles = profiles.map { p in
+            var clean = p
+            clean.proxy.remember = false
+            return clean
+        }
+    }
+    public func encoded() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(self)
+    }
+    public static func decode(_ data: Data) throws -> [Profile] {
+        let iso = JSONDecoder()
+        iso.dateDecodingStrategy = .iso8601
+        if let wrapped = try? iso.decode(ProfileBackup.self, from: data) { return wrapped.profiles }
+        if let list = try? iso.decode([Profile].self, from: data) { return list }
+        let standard = JSONDecoder()
+        if let wrapped = try? standard.decode(ProfileBackup.self, from: data) { return wrapped.profiles }
+        return try standard.decode([Profile].self, from: data)
     }
 }
 
@@ -122,7 +228,7 @@ public func canonicalIP(_ string: String) -> String? {
     return nil
 }
 
-public struct Row: Sendable, Codable, Identifiable {
+public struct Row: Sendable, Codable, Identifiable, Equatable {
     public var profile: Profile
     public var phase: Phase
     public var message: String
@@ -136,19 +242,30 @@ public struct Row: Sendable, Codable, Identifiable {
     }
 }
 
-public enum Action: String, Sendable, Codable { case list, save, open, check, studio, pin, retry, close }
+public enum Action: String, Sendable, Codable {
+    case list, save, delete, importProfiles, open, check, pin, retry, close, shutdown
+}
+
 public struct Request: Sendable, Codable {
     public var action: Action
     public var id: UUID?
     public var profile: Profile?
+    public var profiles: [Profile]?
     public var password: String?
-    public init(_ action: Action, id: UUID? = nil, profile: Profile? = nil, password: String? = nil) {
-        self.action = action; self.id = id; self.profile = profile; self.password = password
+    public var removeData: Bool?
+    public init(_ action: Action, id: UUID? = nil, profile: Profile? = nil, profiles: [Profile]? = nil, password: String? = nil, removeData: Bool? = nil) {
+        self.action = action; self.id = id; self.profile = profile
+        self.profiles = profiles; self.password = password; self.removeData = removeData
     }
 }
+
 public struct Reply: Sendable, Codable {
     public var supportsHTTPProxy: Bool? = true
+    public var workerVersion: Int? = currentWorkerVersion
     public var rows: [Row]
+    public var importedCount: Int?
     public var error: String?
-    public init(_ rows: [Row] = [], error: String? = nil) { self.rows = rows; self.error = error }
+    public init(_ rows: [Row] = [], importedCount: Int? = nil, error: String? = nil) {
+        self.rows = rows; self.importedCount = importedCount; self.error = error
+    }
 }

@@ -83,6 +83,47 @@ import Core
         temporary[p.id] = memory
         if let oldKey, !reuse { SecItemDelete(key(oldKey) as CFDictionary) }
     }
+    func delete(id: UUID) throws {
+        var next = image
+        guard let index = next.profiles.firstIndex(where: { $0.id == id }) else {
+            throw Problem("Profile không tồn tại.")
+        }
+        next.profiles.remove(at: index)
+        let oldKey = next.secrets.removeValue(forKey: id)
+        try commit(next)
+        temporary[id] = nil
+        if let oldKey { SecItemDelete(key(oldKey) as CFDictionary) }
+    }
+    func importProfiles(_ incoming: [Profile], reserved: [UUID: String]) throws -> Int {
+        guard !incoming.isEmpty else { throw Problem("Tệp nhập không có profile nào.") }
+        var next = image
+        var takenIDs = Set(next.profiles.map(\.id))
+        var takenIPs = Set(next.profiles.map(\.pinnedIP).filter { !$0.isEmpty })
+        for ip in reserved.values where !ip.isEmpty { takenIPs.insert(ip) }
+
+        var added = 0
+        for raw in incoming {
+            var p = raw
+            if takenIDs.contains(p.id) { p.id = UUID() }
+            p.proxy.remember = false
+            p.lastIP = ""
+            p.checkedAt = nil
+            p.revision = UUID()
+            try p.validate()
+            if !p.pinnedIP.isEmpty {
+                if takenIPs.contains(p.pinnedIP) {
+                    p.pinnedIP = ""
+                } else {
+                    takenIPs.insert(p.pinnedIP)
+                }
+            }
+            takenIDs.insert(p.id)
+            next.profiles.append(p)
+            added += 1
+        }
+        try commit(next)
+        return added
+    }
     func checkUnique(_ ip: String, for id: UUID, reserved: [UUID: String]) throws {
         guard !ip.isEmpty else { return }
         if let p = profiles.first(where: { $0.id != id && ($0.pinnedIP == ip || reserved[$0.id] == ip) }) {

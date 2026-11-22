@@ -15,7 +15,6 @@ import Core
     var checkingReplacement = false
     var busy = false
     var launchedPages = false
-    var studioTarget: String?
     var initialTarget: String?
     init(_ profile: Profile, _ relay: Relay) { self.profile = profile; self.relay = relay }
 }
@@ -26,23 +25,29 @@ import Core
     private var endedMessages = [UUID: String]()
     typealias Launcher = @MainActor (Profile, UInt16) throws -> ChromePipe
     typealias RelayFactory = (ProxyConfig, String?) -> Relay
+    typealias DataCleaner = @MainActor (UUID) throws -> Void
     private let makeBrowser: Launcher
     private let makeRelay: RelayFactory
+    private let cleanData: DataCleaner
+    var onShutdown: (() -> Void)?
+
     init(storage: Storage, makeBrowser: @escaping Launcher = { profile, port in
         let dir = try ChromeLaunch.prepare(profile)
         return try ChromePipe(binary: ChromeLaunch.binary(), arguments: ChromeLaunch.arguments(profile: profile, dir: dir, port: port))
-    }, makeRelay: @escaping RelayFactory = { Relay(config: $0, password: $1) }) {
+    }, makeRelay: @escaping RelayFactory = { Relay(config: $0, password: $1) }, cleanData: @escaping DataCleaner = {
+        try ChromeLaunch.removeData(for: $0)
+    }) {
         self.storage = storage
         self.makeBrowser = makeBrowser
         self.makeRelay = makeRelay
+        self.cleanData = cleanData
     }
 
     private var reserved: [UUID: String] { sessions.mapValues { $0.profile.pinnedIP } }
     private func pending(_ p: Profile, _ s: Session) -> Bool {
         let a = s.profile
         return s.credentialChanged || p.proxy != a.proxy || p.pinnedIP != a.pinnedIP || p.pages != a.pages || p.downloads != a.downloads ||
-            p.width != a.width || p.height != a.height || p.x != a.x || p.y != a.y || p.language != a.language ||
-            p.channelID != a.channelID
+            p.width != a.width || p.height != a.height || p.x != a.x || p.y != a.y || p.language != a.language
     }
     func rows() -> [Row] {
         storage.profiles.map { p in
@@ -53,7 +58,8 @@ import Core
     func handle(_ req: Request) async -> Reply {
         do {
             switch req.action {
-            case .list: break
+            case .list:
+                break
             case .save:
                 guard let p = req.profile else { throw Problem("Thiếu cấu hình.") }
                 try storage.save(p, newPassword: req.password, reserved: reserved)
@@ -61,10 +67,24 @@ import Core
                     s.credentialChanged = true
                     s.message = "Mật khẩu mới áp dụng khi mở lại phiên."
                 }
-            default:
+            case .importProfiles:
+                guard let list = req.profiles else { throw Problem("Thiếu danh sách profile cần nhập.") }
+                let count = try storage.importProfiles(list, reserved: reserved)
+                return Reply(rows(), importedCount: count)
+            case .delete:
+                guard let id = req.id else { throw Problem("Thiếu mã profile.") }
+                try await deleteProfile(id, removeData: req.removeData ?? true)
+            case .shutdown:
+                guard sessions.isEmpty else {
+                    throw Problem("Đang có phiên Chrome hoạt động. Hãy đóng các phiên trước khi khởi động lại tiến trình nền.")
+                }
+                onShutdown?()
+            case .close:
+                guard let id = req.id, storage.profiles.contains(where: { $0.id == id }) else { throw Problem("Profile không tồn tại.") }
+                await close(id)
+            case .open, .check, .pin, .retry:
                 guard let id = req.id, let p = storage.profiles.first(where: { $0.id == id }) else { throw Problem("Profile không tồn tại.") }
-                if req.action == .close { await close(id) }
-                else { try await operate(req.action, profile: p) }
+                try await operate(req.action, profile: p)
             }
             return Reply(rows())
         } catch { return Reply(rows(), error: error.localizedDescription) }
@@ -75,6 +95,22 @@ import Core
         s.relay.stop()
         if let browser = s.browser { await browser.close() }
         else { sessions[id] = nil }
+    }
+    private func deleteProfile(_ id: UUID, removeData: Bool) async throws {
+        if sessions[id] != nil {
+            await close(id)
+            for _ in 0..<80 where sessions[id] != nil {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard sessions[id] == nil else {
+                throw Problem("Phiên Chrome chưa đóng hoàn tất. Vui lòng thử lại sau giây lát.")
+            }
+        }
+        try storage.delete(id: id)
+        endedMessages[id] = nil
+        if removeData {
+            try cleanData(id)
+        }
     }
     private func launch(_ s: Session) async throws {
         let profile = s.profile
@@ -142,7 +178,7 @@ import Core
             if fresh { try await launch(s) }
             guard let chrome = s.browser else { throw Problem("Chrome chưa sẵn sàng.") }
             let epoch = s.relay.generation
-            let measured = try await chrome.measureIP(relay: s.relay)
+            let measured = try await chrome.measureIP(relay: s.relay, preferredIP: s.profile.pinnedIP)
             guard sessions[profile.id] === s, s.phase != .closing, s.relay.generation == epoch else {
                 throw Problem(s.message.isEmpty ? "Đường truyền vừa thay đổi. Hãy thử lại." : s.message)
             }
@@ -169,7 +205,7 @@ import Core
             }
             s.relay.allow()
             s.phase = .ready
-            if s.wanted != .check { try await present(s, chrome, studio: s.wanted == .studio) }
+            if s.wanted != .check { try await present(s, chrome) }
         } catch {
             if sessions[profile.id] === s && s.phase != .closing {
                 if s.phase != .blocked { s.message = error.localizedDescription }
@@ -184,14 +220,14 @@ import Core
             throw Problem(s.message.isEmpty ? error.localizedDescription : s.message)
         }
     }
-    // A TLS proxy may forward an ordinary origin FIN. Verify before opening the next
-    // connection while established transfers keep their own tunnels.
+    // Periodically verify the route after an idle tunnel closes while established
+    // transfers keep their own tunnels.
     private func verifyReplacement(_ s: Session) async {
         defer { s.checkingReplacement = false }
         guard let browser = s.browser else { s.relay.holdNew(); return }
         let epoch = s.relay.generation
         do {
-            let ip = try await browser.measureIP(relay: s.relay)
+            let ip = try await browser.measureIP(relay: s.relay, preferredIP: s.profile.pinnedIP)
             guard sessions[s.profile.id] === s, s.phase != .closing, epoch == s.relay.generation else { return }
             s.measured = ip
             try storage.record(id: s.profile.id, measured: ip, pin: false)
@@ -209,7 +245,7 @@ import Core
             s.message = error.localizedDescription
         }
     }
-    private func present(_ s: Session, _ chrome: ChromePipe, studio: Bool) async throws {
+    private func present(_ s: Session, _ chrome: ChromePipe) async throws {
         let pages = try await chrome.targets()
         func openFirst(_ url: String) async throws -> String {
             if let initial = s.initialTarget, pages.contains(where: { $0["targetId"] as? String == initial && $0["url"] as? String == "about:blank" }) {
@@ -219,26 +255,17 @@ import Core
             }
             return try await chrome.newTab(url, background: false)
         }
-        if studio, let url = s.profile.studio {
-            let match = pages.first { page in
-                guard let text = page["url"] as? String, let actual = URL(string: text) else { return false }
-                return actual.scheme == "https" && actual.host == "studio.youtube.com" &&
-                    actual.pathComponents.dropFirst().prefix(2).elementsEqual(["channel", s.profile.channelID])
-            }?["targetId"] as? String
-            let target: String
-            if let match { target = match }
-            else if let old = s.studioTarget, pages.contains(where: { $0["targetId"] as? String == old && URL(string: $0["url"] as? String ?? "")?.host == "accounts.google.com" }) { target = old }
-            else { target = try await openFirst(url) }
-            s.launchedPages = true
-            s.studioTarget = target
-            try await chrome.focus(target)
-        } else if !s.launchedPages {
+        if !s.launchedPages {
             let urls = s.profile.urls
             let first = try await openFirst(urls.first ?? "about:blank")
             for url in urls.dropFirst() { _ = try await chrome.newTab(url, background: true) }
             s.launchedPages = true
             try await chrome.focus(first)
-        } else if !pages.isEmpty { chrome.activate() }
-        else { _ = try await chrome.newTab("about:blank", background: false) }
+        } else if !pages.isEmpty {
+            chrome.activate()
+        } else {
+            _ = try await chrome.newTab("about:blank", background: false)
+            chrome.activate()
+        }
     }
 }

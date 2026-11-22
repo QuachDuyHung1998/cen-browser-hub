@@ -42,6 +42,8 @@ final class BrowserTests {
                 }, .global())
                 return tls
             }
+        }, cleanData: { id in
+            try ChromeLaunch.removeData(for: id, root: root, downloadsRoot: root.appendingPathComponent("downloads"))
         })
         @MainActor @Sendable func perform(_ action: Action, _ id: UUID) async throws -> Row {
             let reply = await c.handle(Request(action, id: id))
@@ -75,6 +77,13 @@ final class BrowserTests {
             _ = try await perform(.pin, a.id); _ = try await perform(.pin, b.id)
             try expectEqual(db.profiles.first { $0.id == a.id }?.pinnedIP, "192.0.2.1")
             try expectEqual(db.profiles.first { $0.id == b.id }?.pinnedIP, "192.0.2.2")
+
+            // Verify automatic probe failover when primary IPv4 probe returns 503.
+            try Data().write(to: root.appendingPathComponent("failPrimaryA"))
+            let failoverRow = try await perform(.check, a.id)
+            try expectEqual(failoverRow.phase, .ready)
+            try fm.removeItem(at: root.appendingPathComponent("failPrimaryA"))
+
             _ = try await eval(a, "document.cookie='profile=A; max-age=3600'; document.cookie")
             let cookieB = try await eval(b, "document.cookie") as? String
             try expectFalse(cookieB?.contains("profile=A") ?? false)
@@ -132,6 +141,14 @@ final class BrowserTests {
             }
             let denied = await c.handle(Request(.open, id: b.id))
             try expect(denied.error?.contains("407") == true, denied.error ?? "expected authentication failure")
+
+            // Deleting an open profile closes Chrome and cleans its browser directory.
+            let profileADir = root.appendingPathComponent("Profiles/\(a.id.uuidString)")
+            try expect(fm.fileExists(atPath: profileADir.path))
+            let deleted = await c.handle(Request(.delete, id: a.id, removeData: true))
+            try expectNil(deleted.error)
+            try expectFalse(db.profiles.contains { $0.id == a.id })
+            try expectFalse(fm.fileExists(atPath: profileADir.path))
         } catch {
             for id in [a.id, b.id] { _ = await c.handle(Request(.close, id: id)) }
             throw error
