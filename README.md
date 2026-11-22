@@ -59,6 +59,6 @@ Dừng máy chủ thử bằng Ctrl+C sau khi nghiệm thu. Dung lượng proxy 
 
 ## Dữ liệu và phạm vi
 
-Giao diện SwiftUI giao tiếp với tiến trình nền qua Unix socket trong thư mục riêng của tài khoản macOS hiện tại. Mỗi Chrome dùng một thư mục dữ liệu, một cổng proxy loopback và một pipe DevTools riêng, đồng thời chặn truy vấn DNS trực tiếp ra mạng cục bộ. Tiến trình nền đo IP từ tab HTTPS trong chính phiên Chrome với cơ chế tự động dự phòng qua nhiều dịch vụ đo IP độc lập (`ipify.org`, `checkip.amazonaws.com`, `icanhazip.com`).
+Giao diện SwiftUI giao tiếp với tiến trình nền qua Unix socket trong thư mục riêng của tài khoản macOS hiện tại. Mỗi Chrome dùng một thư mục dữ liệu, một cổng proxy loopback và một pipe DevTools riêng, đồng thời tắt QUIC, dự đoán DNS nền và UDP ngoài proxy. Tiến trình nền đo IP từ tab HTTPS trong chính phiên Chrome với cơ chế tự động dự phòng qua nhiều dịch vụ đo IP độc lập (`ipify.org`, `checkip.amazonaws.com`, `icanhazip.com`).
 
 Thông tin profile nằm ở **~/Library/Application Support/CenProxy/profiles.json**, dữ liệu Chrome nằm trong **Profiles** cùng thư mục. Chrome Sync bị tắt cho các phiên app quản lý.

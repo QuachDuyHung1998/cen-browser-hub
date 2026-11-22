@@ -200,7 +200,6 @@ enum ChromeLaunch {
         ["--user-data-dir=\(dir.path)",
          "--proxy-server=http://127.0.0.1:\(port)",
          "--proxy-bypass-list=<-loopback>",
-         "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
          "--disable-quic",
          "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
          "--disable-sync",

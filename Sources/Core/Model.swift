@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-public let currentWorkerVersion = 3
+public let currentWorkerVersion = 4
 
 public struct Problem: LocalizedError {
     public let errorDescription: String?
