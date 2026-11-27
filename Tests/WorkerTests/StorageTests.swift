@@ -10,12 +10,14 @@ final class StorageTests {
         a.name = "A"; a.proxy.host = "proxy.example"; a.proxy.username = "demo"
         let secret = UUID().uuidString
         try store.save(a, newPassword: secret, reserved: [:])
-        try store.record(id: a.id, measured: "192.0.2.1", pin: true)
+        try store.record(id: a.id, measured: "192.0.2.1", pin: true, geo: GeoSnapshot(timezone: "America/New_York", countryCode: "US"))
         a = try required(store.profiles.first)
+        try expectEqual(a.geo.timezone, "America/New_York")
         try expectEqual(try store.password(a), secret)
         let stale = a
         a.name = "Renamed"
         try store.save(a, newPassword: nil, reserved: [:])
+        try expectEqual(store.profiles.first?.geo.timezone, "America/New_York")
         try expectThrows(try store.save(stale, newPassword: nil, reserved: [:]))
         var b = a.duplicate(); b.proxy.host = "b.example"; b.pinnedIP = "192.0.2.1"
         try expectThrows(try store.save(b, newPassword: nil, reserved: [:]))
@@ -38,11 +40,11 @@ final class StorageTests {
         a.proxy.username = "alice"
         try store.save(a, newPassword: "pw", reserved: [:])
 
-        // Re-importing the same profile allocates a new UUID and clears the colliding pinned IP.
         let imported = try store.importProfiles([a], reserved: [:])
         try expectEqual(imported, 1)
         try expectEqual(store.profiles.count, 2)
         try expectDifferent(store.profiles[0].id, store.profiles[1].id)
+        try expectDifferent(store.profiles[0].fingerprint.seed, store.profiles[1].fingerprint.seed)
         try expectEqual(store.profiles[0].pinnedIP, "192.0.2.10")
         try expectEqual(store.profiles[1].pinnedIP, "")
 
@@ -88,5 +90,44 @@ final class StorageTests {
         try expectEqual(rechecked, 1)
         strict.allow()
         try expectEqual(delayedAccepted, true)
+    }
+
+    func testAntidetectArgumentsAndProbeParsing() throws {
+        var p = Profile()
+        p.fingerprint.seed = 777_888
+        p.fingerprint.platform = .windows
+        p.fingerprint.brand = "Edge"
+        p.fingerprint.hardwareConcurrency = 12
+        p.geo = GeoSnapshot(timezone: "America/Los_Angeles", countryCode: "US", latitude: 34.05, longitude: -118.24)
+        let dir = URL(fileURLWithPath: "/tmp/p")
+
+        let standardArgs = ChromeLaunch.arguments(profile: p, dir: dir, port: 9999, isAntidetect: false)
+        try expectFalse(standardArgs.contains { $0.hasPrefix("--fingerprint=") })
+        try expectFalse(standardArgs.contains { $0.hasPrefix("--disable-blink-features=") })
+        try expectFalse(standardArgs.contains { $0.hasPrefix("--host-resolver-rules=") })
+        try expect(standardArgs.contains("--lang=en-US"))
+
+        let antiArgs = ChromeLaunch.arguments(profile: p, dir: dir, port: 9999, isAntidetect: true)
+        try expect(antiArgs.contains("--disable-blink-features=AutomationControlled"))
+        try expect(antiArgs.contains("--fingerprint=777888"))
+        try expect(antiArgs.contains("--fingerprint-platform=windows"))
+        try expect(antiArgs.contains("--fingerprint-brand=Edge"))
+        try expect(antiArgs.contains("--fingerprint-hardware-concurrency=12"))
+        try expect(antiArgs.contains("--timezone=America/Los_Angeles"))
+        try expect(antiArgs.contains("--accept-lang=en-US,en"))
+
+        let ipwhoJSON = #"{"ip":"203.0.113.9","success":true,"country_code":"DE","latitude":52.52,"longitude":13.405,"timezone":{"id":"Europe/Berlin"}}"#
+        let parsed1 = try required(ProbeResult.parse(ipwhoJSON, json: true))
+        try expectEqual(parsed1.ip, "203.0.113.9")
+        try expectEqual(parsed1.geo.countryCode, "DE")
+        try expectEqual(parsed1.geo.timezone, "Europe/Berlin")
+        try expectEqual(parsed1.geo.latitude, 52.52)
+
+        let ipinfoJSON = #"{"ip":"198.51.100.4","country":"JP","loc":"35.6895,139.6917","timezone":"Asia/Tokyo"}"#
+        let parsed2 = try required(ProbeResult.parse(ipinfoJSON, json: true))
+        try expectEqual(parsed2.ip, "198.51.100.4")
+        try expectEqual(parsed2.geo.countryCode, "JP")
+        try expectEqual(parsed2.geo.timezone, "Asia/Tokyo")
+        try expectEqual(parsed2.geo.longitude, 139.6917)
     }
 }

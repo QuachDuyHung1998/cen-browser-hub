@@ -27,11 +27,13 @@ final class BrowserTests {
         let db = try Storage(root: root.appendingPathComponent("db"))
         let c = Coordinator(storage: db, makeBrowser: { p, port in
             let dir = try ChromeLaunch.prepare(p, root: root, downloadsRoot: root.appendingPathComponent("downloads"))
-            let args = ["--headless=new", "--ignore-certificate-errors-spki-list=\(spki)"] +
-                ChromeLaunch.arguments(profile: p, dir: dir, port: port)
-            let browser = try ChromePipe(binary: ChromeLaunch.binary(), arguments: args)
+            let env = GeoCatalog.resolveEnvironment(for: p)
+            let args = ["--headless=new", "--disable-blink-features=AutomationControlled", "--ignore-certificate-errors-spki-list=\(spki)"] +
+                ChromeLaunch.arguments(profile: p, dir: dir, port: port, isAntidetect: false, environment: env)
+            let bin = try ChromeLaunch.binary()
+            let browser = try ChromePipe(binary: bin, arguments: args, timezone: env.timezone)
             browsers[p.id] = browser
-            return browser
+            return (browser, ResolvedBrowser(executablePath: bin, displayName: "Google Chrome", isAntidetect: false))
         }, makeRelay: { config, password in
             Relay(config: config, password: password) {
                 let tls = NWProtocolTLS.Options()
@@ -62,9 +64,8 @@ final class BrowserTests {
             let chrome = try required(browsers[profile.id])
             let pages = try await chrome.targets()
             let page = try required(pages.first { ($0["url"] as? String)?.contains("web.cen.invalid") == true })
-            let session = try await chrome.attach(try required(page["targetId"] as? String))
+            let session = try await chrome.session(for: try required(page["targetId"] as? String))
             let value = try await chrome.call("Runtime.evaluate", ["expression": expression, "returnByValue": true, "awaitPromise": true], session: session, timeout: 15)
-            _ = try await chrome.call("Target.detachFromTarget", ["sessionId": session])
             return (value["result"] as? [String: Any])?["value"]
         }
         let a = try await make("A", ports[0], .https), b = try await make("B", ports[1], .http)
@@ -77,8 +78,22 @@ final class BrowserTests {
             _ = try await perform(.pin, a.id); _ = try await perform(.pin, b.id)
             try expectEqual(db.profiles.first { $0.id == a.id }?.pinnedIP, "192.0.2.1")
             try expectEqual(db.profiles.first { $0.id == b.id }?.pinnedIP, "192.0.2.2")
+            try expectEqual(db.profiles.first { $0.id == a.id }?.geo.timezone, "America/New_York")
+            try expectEqual(db.profiles.first { $0.id == b.id }?.geo.timezone, "Asia/Tokyo")
 
-            // Verify automatic probe failover when primary IPv4 probe returns 503.
+            // Verify live Antidetect environment isolation across simultaneous profiles & stealth webdriver state.
+            let tzA = try await eval(a, "Intl.DateTimeFormat().resolvedOptions().timeZone") as? String
+            let tzB = try await eval(b, "Intl.DateTimeFormat().resolvedOptions().timeZone") as? String
+            try expectEqual(tzA, "America/New_York")
+            try expectEqual(tzB, "Asia/Tokyo")
+            let locA = try await eval(a, "Intl.DateTimeFormat().resolvedOptions().locale") as? String
+            let locB = try await eval(b, "Intl.DateTimeFormat().resolvedOptions().locale") as? String
+            try expect(locA?.hasPrefix("en") == true, "expected en locale for US IP, got \(locA ?? "nil")")
+            try expect(locB?.hasPrefix("ja") == true, "expected ja locale for JP IP, got \(locB ?? "nil")")
+            let webdriverA = try await eval(a, "navigator.webdriver") as? Bool
+            try expectEqual(webdriverA, false)
+
+            // Verify automatic probe failover when rich GeoIP endpoints return 503.
             try Data().write(to: root.appendingPathComponent("failPrimaryA"))
             let failoverRow = try await perform(.check, a.id)
             try expectEqual(failoverRow.phase, .ready)
@@ -120,7 +135,7 @@ final class BrowserTests {
             try Data("invalid".utf8).write(to: root.appendingPathComponent("ipA"))
             let malformed = await c.handle(Request(.check, id: a.id))
             try expectPresent(malformed.error)
-            try Data(#"{"ip":"192.0.2.1"}"#.utf8).write(to: root.appendingPathComponent("ipA"))
+            try Data(#"{"ip":"192.0.2.1","country":"US","timezone":"America/New_York"}"#.utf8).write(to: root.appendingPathComponent("ipA"))
             _ = try await perform(.check, a.id)
             _ = await c.handle(Request(.close, id: a.id))
             for _ in 0..<80 where c.rows().first(where: { $0.id == a.id })?.phase != .stopped {
@@ -129,6 +144,8 @@ final class BrowserTests {
             _ = try await perform(.open, a.id)
             let cookieA = try await eval(a, "document.cookie") as? String
             try expect(cookieA?.contains("profile=A") == true)
+            let tzAReopen = try await eval(a, "Intl.DateTimeFormat().resolvedOptions().timeZone") as? String
+            try expectEqual(tzAReopen, "America/New_York")
             let log = try String(contentsOf: root.appendingPathComponent("requests"), encoding: .utf8)
             try expect(log.contains("A GET /A")); try expect(log.contains("B GET /B"))
             try expect(log.contains("B POST 4194304"))
@@ -142,7 +159,7 @@ final class BrowserTests {
             let denied = await c.handle(Request(.open, id: b.id))
             try expect(denied.error?.contains("407") == true, denied.error ?? "expected authentication failure")
 
-            // Deleting an open profile closes Chrome and cleans its browser directory.
+            // Deleting an open profile closes browser and cleans its directory.
             let profileADir = root.appendingPathComponent("Profiles/\(a.id.uuidString)")
             try expect(fm.fileExists(atPath: profileADir.path))
             let deleted = await c.handle(Request(.delete, id: a.id, removeData: true))

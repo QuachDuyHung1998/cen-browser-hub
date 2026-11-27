@@ -17,6 +17,13 @@ final class ProfileTests {
         let current = try decoder.decode(Reply.self, from: JSONEncoder().encode(Reply()))
         try expectEqual(current.supportsHTTPProxy, true)
         try expectEqual(current.workerVersion, currentWorkerVersion)
+
+        // Legacy profile JSON without fingerprint/geo decodes cleanly with a deterministic seed.
+        let legacyProfileJSON = Data(#"{"id":"11111111-2222-3333-4444-555555555555","name":"Old","proxy":{"host":"p.example","port":443,"username":"","remember":false}}"#.utf8)
+        let decoded1 = try decoder.decode(Profile.self, from: legacyProfileJSON)
+        let decoded2 = try decoder.decode(Profile.self, from: legacyProfileJSON)
+        try expectEqual(decoded1.fingerprint.seed, decoded2.fingerprint.seed)
+        try expect(decoded1.fingerprint.seed >= 100_000)
     }
 
     func testQuickProxyParsing() throws {
@@ -72,8 +79,14 @@ final class ProfileTests {
         source.name = "A"; source.group = "Nhóm 1"; source.pages = "https://example.org"
         source.pinnedIP = "192.0.2.1"; source.proxy.username = "alice"; source.downloads = "/tmp/shared"
         source.lastIP = source.pinnedIP
+        source.fingerprint.seed = 424_242
+        source.fingerprint.platform = .windows
+        source.geo = GeoSnapshot(timezone: "America/New_York", countryCode: "US", latitude: 40.7, longitude: -74.0)
         let copy = source.duplicate()
         try expectDifferent(source.id, copy.id)
+        try expectDifferent(source.fingerprint.seed, copy.fingerprint.seed)
+        try expectEqual(copy.fingerprint.platform, .windows)
+        try expect(copy.geo.timezone.isEmpty && copy.geo.countryCode.isEmpty)
         try expectEqual(copy.pages, source.pages); try expectEqual(copy.group, source.group)
         try expect(copy.pinnedIP.isEmpty && copy.lastIP.isEmpty && copy.proxy.username.isEmpty && copy.downloads.isEmpty)
     }
@@ -90,6 +103,33 @@ final class ProfileTests {
         let decoded = try ProfileBackup.decode(encoded)
         try expectEqual(decoded.count, 1)
         try expectEqual(decoded[0].name, "Backup A")
+        try expectEqual(decoded[0].fingerprint.seed, p.fingerprint.seed)
         try expectFalse(decoded[0].proxy.remember)
+    }
+
+    func testGeoEnvironmentAndAntidetectValidation() throws {
+        var p = Profile()
+        p.name = "GeoTest"
+        p.proxy.host = "proxy.example"
+        p.geo = GeoSnapshot(timezone: "Asia/Tokyo", countryCode: "JP", latitude: 35.6762, longitude: 139.6503)
+        let env = GeoCatalog.resolveEnvironment(for: p)
+        try expectEqual(env.timezone, "Asia/Tokyo")
+        try expectEqual(env.locale, "ja-JP")
+        try expect(env.acceptLanguage.hasPrefix("ja-JP"))
+        try expectPresent(env.latitude)
+        try expectPresent(env.longitude)
+
+        // Deterministic coordinate jitter differs across distinct profile seeds.
+        var p2 = p
+        p2.fingerprint.seed = p.fingerprint.seed &+ 999
+        let env2 = GeoCatalog.resolveEnvironment(for: p2)
+        try expectDifferent(env.latitude, env2.latitude)
+
+        p.fingerprint.autoGeo = false
+        p.fingerprint.manualTimezone = "Invalid/Zone"
+        try expectThrows(try p.validate())
+        p.fingerprint.manualTimezone = "Europe/London"
+        try p.validate()
+        try expectEqual(GeoCatalog.resolveEnvironment(for: p).timezone, "Europe/London")
     }
 }

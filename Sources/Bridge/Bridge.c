@@ -73,7 +73,7 @@ int cp_write_all(int fd, const void *buf, size_t len) {
 }
 
 // Chrome reads NUL-framed CDP messages on fd 3 and answers on fd 4.
-int cp_chrome_spawn(const char *path, char *const argv[], pid_t *pid, int *to_child, int *from_child) {
+int cp_chrome_spawn(const char *path, char *const argv[], char *const envp[], pid_t *pid, int *to_child, int *from_child) {
     int inpipe[2], outpipe[2];
     if (pipe(inpipe) < 0) return errno;
     if (pipe(outpipe) < 0) {
@@ -95,7 +95,7 @@ int cp_chrome_spawn(const char *path, char *const argv[], pid_t *pid, int *to_ch
     if (!err) err = posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
     if (!err) err = posix_spawn_file_actions_adddup2(&actions, rd, 3);
     if (!err) err = posix_spawn_file_actions_adddup2(&actions, wr, 4);
-    if (!err) err = posix_spawn(pid, path, &actions, &attr, argv, environ);
+    if (!err) err = posix_spawn(pid, path, &actions, &attr, argv, envp ? envp : environ);
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attr);
     if (rd >= 0) close(rd);

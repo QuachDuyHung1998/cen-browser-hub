@@ -34,10 +34,10 @@ class Origin(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         host = self.headers.get('Host', '')
-        if 'api.ipify.org' in host and (root / ('failPrimary' + self.server.label)).exists():
+        if ('ipwho.is' in host or 'ipinfo.io' in host) and (root / ('failPrimary' + self.server.label)).exists():
             self.send_error(503)
             return
-        if 'ipify.org' in host:
+        if any(h in host for h in ('ipwho.is', 'ipinfo.io', 'ipify.org')):
             data = (root / ('ip' + self.server.label)).read_bytes()
             self.respond(data, 'application/json')
         elif 'checkip.amazonaws.com' in host:
@@ -92,7 +92,7 @@ class Gateway(socketserver.BaseRequestHandler):
             if b'Proxy-Authorization: Basic ' + base64.b64encode(b'tester:secret') not in header:
                 client.sendall(b'HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n')
                 return
-            if host not in (b'api64.ipify.org', b'api.ipify.org', b'checkip.amazonaws.com', b'web.cen.invalid'):
+            if host not in (b'ipwho.is', b'ipinfo.io', b'api64.ipify.org', b'api.ipify.org', b'checkip.amazonaws.com', b'web.cen.invalid'):
                 client.sendall(b'HTTP/1.1 403 Test Fixture\r\nContent-Length: 0\r\n\r\n')
                 return
             with socket.create_connection(('127.0.0.1', self.server.origin)) as remote:
@@ -116,8 +116,12 @@ class Server(socketserver.ThreadingTCPServer):
 
 
 ports = []
-for label, ip in [('A', '192.0.2.1'), ('B', '192.0.2.2')]:
-    (root / ('ip' + label)).write_text(json.dumps({'ip': ip}))
+fixtures = [
+    ('A', {'ip': '192.0.2.1', 'country': 'US', 'timezone': 'America/New_York', 'latitude': 40.7128, 'longitude': -74.0060}),
+    ('B', {'ip': '192.0.2.2', 'country': 'JP', 'timezone': 'Asia/Tokyo', 'latitude': 35.6762, 'longitude': 139.6503}),
+]
+for label, payload in fixtures:
+    (root / ('ip' + label)).write_text(json.dumps(payload))
     origin = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Origin)
     origin.label = label
     origin.socket = ctx.wrap_socket(origin.socket, server_side=True)

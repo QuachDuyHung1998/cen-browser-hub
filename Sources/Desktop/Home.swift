@@ -20,7 +20,9 @@ struct Home: View {
             let p = r.profile
             return (group == nil || group == p.group) && (tag.isEmpty || p.tagList.contains(tag)) &&
                 (status == nil || status == r.phase) && (search.isEmpty ||
-                [p.name, p.group, p.tags, p.proxy.host, p.pinnedIP, p.lastIP].contains { $0.localizedStandardContains(search) })
+                [p.name, p.group, p.tags, p.proxy.host, p.pinnedIP, p.lastIP, p.geo.countryCode, p.geo.timezone].contains {
+                    $0.localizedStandardContains(search)
+                })
         }
     }
     var body: some View {
@@ -45,7 +47,12 @@ struct Home: View {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(group ?? "Tất cả profile").font(.largeTitle.weight(.semibold))
-                        Text("\(visible.count) profile").foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Text("\(visible.count) profile").foregroundStyle(.secondary)
+                            Text("·").foregroundStyle(.tertiary)
+                            Text(model.antidetectAvailable ? "Nhân Antidetect: \(model.antidetectName ?? "Sẵn sàng")" : "Nhân mặc định: Google Chrome + Đồng bộ IP")
+                                .font(.callout).foregroundStyle(model.antidetectAvailable ? accent : .secondary)
+                        }
                     }
                     Spacer()
                     Menu {
@@ -60,7 +67,7 @@ struct Home: View {
                 HStack {
                     HStack {
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        TextField("Tìm tên, nhóm hoặc IP", text: $search).textFieldStyle(.plain)
+                        TextField("Tìm tên, nhóm, quốc gia hoặc IP", text: $search).textFieldStyle(.plain)
                         if !search.isEmpty {
                             Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
                                 .buttonStyle(.plain)
@@ -111,7 +118,15 @@ struct Home: View {
                                     .font(.caption).foregroundStyle(.secondary)
                             }.padding(.vertical, 5)
                         }.width(min: 140, ideal: 195)
-                        TableColumn("IP đã lưu") { r in Text(r.profile.pinnedIP.isEmpty ? "Chưa lưu" : r.profile.pinnedIP).monospacedDigit() }.width(min: 85, ideal: 118)
+                        TableColumn("IP & Vị trí") { r in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(r.profile.pinnedIP.isEmpty ? "Chưa lưu" : r.profile.pinnedIP).monospacedDigit()
+                                let geoLabel = geoCaption(for: r.profile)
+                                if !geoLabel.isEmpty {
+                                    Text(geoLabel).font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                        }.width(min: 105, ideal: 150)
                         TableColumn("Lần đo gần nhất") { r in
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(r.profile.lastIP.isEmpty ? "—" : r.profile.lastIP).monospacedDigit()
@@ -154,6 +169,7 @@ struct Home: View {
                                 if r.phase != .stopped { Button("Đóng phiên") { confirmingClose = r } }
                                 Button("Xóa…", role: .destructive) { confirmingDelete = r }.disabled(busy(r))
                             }
+                            Text(fingerprintSummary(for: r)).font(.caption).foregroundStyle(.secondary)
                             if !r.message.isEmpty { Text(r.message).textSelection(.enabled).foregroundStyle(r.phase == .blocked ? .orange : .secondary) }
                             if r.pending { Text("Cấu hình mới sẽ áp dụng sau khi đóng và mở lại phiên.").font(.callout).foregroundStyle(.orange) }
                             if !r.profile.note.isEmpty { Text(r.profile.note).foregroundStyle(.secondary).lineLimit(2) }
@@ -168,16 +184,16 @@ struct Home: View {
         .alert("Cen Proxy", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
             Button("Đóng") { model.alert = nil }
         } message: { Text(model.alert ?? "") }
-        .confirmationDialog("Đóng phiên Chrome của \(confirmingClose?.profile.name ?? "")?", isPresented: Binding(get: { confirmingClose != nil }, set: { if !$0 { confirmingClose = nil } }), titleVisibility: .visible, presenting: confirmingClose) { row in
+        .confirmationDialog("Đóng phiên trình duyệt của \(confirmingClose?.profile.name ?? "")?", isPresented: Binding(get: { confirmingClose != nil }, set: { if !$0 { confirmingClose = nil } }), titleVisibility: .visible, presenting: confirmingClose) { row in
             Button("Đóng phiên", role: .destructive) { model.run(.close, id: row.id) }
             Button("Hủy", role: .cancel) {}
         } message: { _ in Text("Các tab của profile sẽ đóng và lượt tải đang chạy sẽ bị ngắt.") }
         .confirmationDialog("Xóa profile “\(confirmingDelete?.profile.name ?? "")”?", isPresented: Binding(get: { confirmingDelete != nil }, set: { if !$0 { confirmingDelete = nil } }), titleVisibility: .visible, presenting: confirmingDelete) { row in
-            Button("Xóa profile và dữ liệu Chrome", role: .destructive) {
+            Button("Xóa profile và dữ liệu trình duyệt", role: .destructive) {
                 if selected == row.id { selected = nil }
                 model.delete(id: row.id, removeData: true)
             }
-            Button("Chỉ xóa cấu hình (giữ dữ liệu Chrome)") {
+            Button("Chỉ xóa cấu hình (giữ dữ liệu trình duyệt)") {
                 if selected == row.id { selected = nil }
                 model.delete(id: row.id, removeData: false)
             }
@@ -185,8 +201,20 @@ struct Home: View {
         } message: { row in
             Text(row.phase == .stopped
                  ? "Mật khẩu lưu trong Keychain cũng sẽ được xóa. Các tệp đã tải về trong Downloads vẫn được giữ nguyên."
-                 : "Phiên Chrome đang mở của profile này sẽ được đóng trước khi xóa.")
+                 : "Phiên đang mở của profile này sẽ được đóng trước khi xóa.")
         }
+    }
+    private func geoCaption(for p: Profile) -> String {
+        let env = GeoCatalog.resolveEnvironment(for: p)
+        return [p.geo.countryCode, env.timezone].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+    private func fingerprintSummary(for r: Row) -> String {
+        let p = r.profile
+        let env = GeoCatalog.resolveEnvironment(for: p)
+        let engine = !r.activeEngine.isEmpty ? r.activeEngine : p.fingerprint.browser.title
+        var parts = [engine, "Seed #\(p.fingerprint.seed)", p.fingerprint.platform.title, "Ngôn ngữ \(env.locale)"]
+        if !env.timezone.isEmpty { parts.append("Múi giờ \(env.timezone)") }
+        return parts.joined(separator: " · ")
     }
     private func primaryTitle(for row: Row) -> String {
         row.phase == .awaitingPin ? "Lưu và mở" : row.phase == .blocked ? "Thử lại" : "Mở"

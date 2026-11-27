@@ -44,7 +44,7 @@ import Core
         let old = profiles.first { $0.id == p.id }
         guard old == nil || old?.revision == p.revision else { throw Problem("Profile vừa được sửa. Mở lại biểu mẫu để dùng cấu hình mới.") }
         try checkUnique(p.pinnedIP, for: p.id, reserved: reserved)
-        // Only keep credentials for the same server and username unless explicitly replaced.
+        // Only keep credentials and cached geo snapshot for the same server and username.
         let sameIdentity = old.map { $0.proxy.host == p.proxy.host && $0.proxy.port == p.proxy.port && $0.proxy.username == p.proxy.username } ?? false
         var next = image
         let oldKey = next.secrets[p.id]
@@ -70,8 +70,9 @@ import Core
                 } else { memory = value }
             } else { p.proxy.remember = false }
         }
-        p.lastIP = old?.lastIP ?? ""
-        p.checkedAt = old?.checkedAt
+        p.geo = sameIdentity ? (old?.geo ?? p.geo) : GeoSnapshot()
+        p.lastIP = sameIdentity ? (old?.lastIP ?? "") : ""
+        p.checkedAt = sameIdentity ? old?.checkedAt : nil
         p.revision = UUID()
         if let index = next.profiles.firstIndex(where: { $0.id == p.id }) { next.profiles[index] = p }
         else { next.profiles.append(p) }
@@ -104,7 +105,10 @@ import Core
         var added = 0
         for raw in incoming {
             var p = raw
-            if takenIDs.contains(p.id) { p.id = UUID() }
+            if takenIDs.contains(p.id) {
+                p.id = UUID()
+                p.fingerprint.seed = FingerprintConfig.randomSeed()
+            }
             p.proxy.remember = false
             p.lastIP = ""
             p.checkedAt = nil
@@ -113,6 +117,7 @@ import Core
             if !p.pinnedIP.isEmpty {
                 if takenIPs.contains(p.pinnedIP) {
                     p.pinnedIP = ""
+                    p.geo = GeoSnapshot()
                 } else {
                     takenIPs.insert(p.pinnedIP)
                 }
@@ -130,15 +135,30 @@ import Core
             throw Problem("IP \(ip) đã thuộc profile “\(p.name)”.")
         }
     }
-    func record(id: UUID, measured: String, pin: Bool) throws {
+    @discardableResult
+    func record(id: UUID, measured: String, pin: Bool, geo: GeoSnapshot? = nil) throws -> GeoSnapshot {
         var next = image
         guard let i = next.profiles.firstIndex(where: { $0.id == id }) else { throw Problem("Profile không tồn tại.") }
         if pin {
             next.profiles[i].pinnedIP = measured
             next.profiles[i].revision = UUID()
         }
+        if let geo {
+            var merged = next.profiles[i].geo
+            if !geo.timezone.isEmpty { merged.timezone = geo.timezone }
+            if !geo.countryCode.isEmpty { merged.countryCode = geo.countryCode }
+            if let lat = geo.latitude, let lon = geo.longitude {
+                merged.latitude = lat
+                merged.longitude = lon
+            }
+            if merged != next.profiles[i].geo {
+                next.profiles[i].geo = merged
+                next.profiles[i].revision = UUID()
+            }
+        }
         next.profiles[i].lastIP = measured
         next.profiles[i].checkedAt = Date()
         try commit(next)
+        return next.profiles[i].geo
     }
 }

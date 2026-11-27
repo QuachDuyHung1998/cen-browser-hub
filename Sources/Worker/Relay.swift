@@ -7,6 +7,60 @@ struct ProbeEndpoint: Sendable {
     let host: String
     let path: String
     let json: Bool
+    let richGeo: Bool
+}
+
+struct ProbeResult: Sendable, Equatable {
+    let ip: String
+    var geo: GeoSnapshot
+
+    static func parse(_ body: String, json: Bool) -> ProbeResult? {
+        if !json {
+            guard let ip = canonicalIP(body.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+            return ProbeResult(ip: ip, geo: GeoSnapshot())
+        }
+        guard let object = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any] else {
+            return nil
+        }
+        if let success = object["success"] as? Bool, !success { return nil }
+        let rawIP = (object["ip"] as? String) ?? (object["ipAddress"] as? String) ?? (object["query"] as? String)
+        guard let rawIP, let ip = canonicalIP(rawIP) else { return nil }
+
+        var tz = ""
+        if let tzString = object["timezone"] as? String, GeoCatalog.isValidTimezone(tzString) {
+            tz = tzString.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let tzDict = object["timezone"] as? [String: Any],
+                  let tzID = tzDict["id"] as? String, GeoCatalog.isValidTimezone(tzID) {
+            tz = tzID.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let tzList = object["timeZones"] as? [String],
+                  let first = tzList.first(where: { GeoCatalog.isValidTimezone($0) }) {
+            tz = first.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        var country = ""
+        let rawCountry = (object["country_code"] as? String) ?? (object["countryCode"] as? String) ?? (object["country"] as? String)
+        if let rawCountry {
+            let trimmed = rawCountry.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if trimmed.range(of: #"^[A-Z]{2}$"#, options: .regularExpression) != nil {
+                country = trimmed
+            }
+        }
+
+        var lat = (object["latitude"] as? NSNumber)?.doubleValue
+        var lon = (object["longitude"] as? NSNumber)?.doubleValue
+        if (lat == nil || lon == nil), let loc = object["loc"] as? String {
+            let parts = loc.split(separator: ",")
+            if parts.count == 2, let parsedLat = Double(parts[0].trimmingCharacters(in: .whitespaces)),
+               let parsedLon = Double(parts[1].trimmingCharacters(in: .whitespaces)) {
+                lat = parsedLat
+                lon = parsedLon
+            }
+        }
+        if let la = lat, let lo = lon, (!(-90.0...90.0).contains(la) || !(-180.0...180.0).contains(lo)) {
+            lat = nil; lon = nil
+        }
+        return ProbeResult(ip: ip, geo: GeoSnapshot(timezone: tz, countryCode: country, latitude: lat, longitude: lon))
+    }
 }
 
 struct ProxyRequest {
@@ -44,27 +98,38 @@ struct ProxyRequest {
 // State and all Network.framework callbacks are confined to the main dispatch queue.
 final class Relay {
     static let defaultProbeEndpoints: [ProbeEndpoint] = [
-        ProbeEndpoint(host: "api64.ipify.org", path: "/?format=json", json: true),
-        ProbeEndpoint(host: "api.ipify.org", path: "/?format=json", json: true),
-        ProbeEndpoint(host: "checkip.amazonaws.com", path: "/", json: false),
-        ProbeEndpoint(host: "icanhazip.com", path: "/", json: false)
+        ProbeEndpoint(host: "ipwho.is", path: "/", json: true, richGeo: true),
+        ProbeEndpoint(host: "ipinfo.io", path: "/json", json: true, richGeo: true),
+        ProbeEndpoint(host: "free.freeipapi.com", path: "/api/json", json: true, richGeo: true),
+        ProbeEndpoint(host: "api64.ipify.org", path: "/?format=json", json: true, richGeo: false),
+        ProbeEndpoint(host: "api.ipify.org", path: "/?format=json", json: true, richGeo: false),
+        ProbeEndpoint(host: "checkip.amazonaws.com", path: "/", json: false, richGeo: false),
+        ProbeEndpoint(host: "icanhazip.com", path: "/", json: false, richGeo: false)
     ]
     static let probeHosts = Set(defaultProbeEndpoints.map(\.host))
 
     static func orderedProbes(preferredIP: String) -> [ProbeEndpoint] {
-        guard !preferredIP.isEmpty else { return defaultProbeEndpoints }
+        let rich = defaultProbeEndpoints.filter(\.richGeo)
+        let plain = defaultProbeEndpoints.filter { !$0.richGeo }
+        guard !preferredIP.isEmpty else { return rich + plain }
         if preferredIP.contains(":") {
-            return defaultProbeEndpoints.sorted { a, b in
+            let v6Plain = plain.sorted { a, b in
                 let a6 = a.host == "api64.ipify.org" || a.host == "icanhazip.com"
                 let b6 = b.host == "api64.ipify.org" || b.host == "icanhazip.com"
                 return a6 && !b6
             }
+            return rich + v6Plain
         } else {
-            return defaultProbeEndpoints.sorted { a, b in
+            // Prefer IPv4-friendly endpoints so dual-stack gateways match pinned IPv4 addresses.
+            let v4Rich = rich.sorted { a, b in
+                (a.host == "ipinfo.io") && (b.host != "ipinfo.io")
+            }
+            let v4Plain = plain.sorted { a, b in
                 let a4 = a.host == "api.ipify.org" || a.host == "checkip.amazonaws.com"
                 let b4 = b.host == "api.ipify.org" || b.host == "checkip.amazonaws.com"
                 return a4 && !b4
             }
+            return v4Rich + v4Plain
         }
     }
 
@@ -331,8 +396,6 @@ private final class Flow {
             func next() {
                 guard !self.ended else { return }
                 if eof {
-                    // Origins regularly close idle tunnels. Keep unrelated live transfers
-                    // intact, and periodically verify the route before admitting replacements.
                     if fromProxy && self.isTunnel && !self.isProbe { self.relay.endedByPeer() }
                     self.finish()
                 } else { self.pump(from: source, to: destination, fromProxy: fromProxy) }

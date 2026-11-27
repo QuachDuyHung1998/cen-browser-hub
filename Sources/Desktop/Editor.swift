@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import Core
 
 struct Editor: View {
@@ -24,7 +25,8 @@ struct Editor: View {
             Picker("Cấu hình", selection: $tab) {
                 Text("Profile").tag(0)
                 Text("Proxy").tag(1)
-                Text("Trình duyệt").tag(2)
+                Text("Chống phát hiện").tag(2)
+                Text("Trình duyệt").tag(3)
             }.pickerStyle(.segmented).labelsHidden()
             Form {
                 if tab == 0 {
@@ -68,11 +70,88 @@ struct Editor: View {
                         }
                     }
                     Section {
-                        TextField("IP cố định", text: $p.pinnedIP, prompt: Text("Tự đo từ Chrome"))
+                        TextField("IP cố định", text: $p.pinnedIP, prompt: Text("Tự đo từ trình duyệt"))
                     } footer: { Text("Để trống để đo và xác nhận IP ở lần mở đầu tiên, hoặc điền IP do nhà cung cấp cấp.") }
+                } else if tab == 2 {
+                    Section {
+                        Picker("Nhân trình duyệt", selection: $p.fingerprint.browser) {
+                            ForEach(BrowserKind.allCases, id: \.self) { kind in
+                                Text(kind.title).tag(kind)
+                            }
+                        }
+                        HStack {
+                            TextField("Ứng dụng riêng", text: $p.fingerprint.customBrowserPath, prompt: Text("Mặc định tự dò trong /Applications"))
+                            if !p.fingerprint.customBrowserPath.isEmpty {
+                                Button("Xóa") { p.fingerprint.customBrowserPath = "" }
+                            }
+                            Button("Chọn .app…") { pickBrowserApp() }
+                        }
+                    } header: {
+                        Text("Nhân trình duyệt")
+                    } footer: {
+                        if !p.fingerprint.customBrowserPath.isEmpty {
+                            Text("Đang chỉ định trình duyệt riêng tại \(p.fingerprint.customBrowserPath).")
+                        } else if model.antidetectAvailable, let name = model.antidetectName {
+                            Text("Đã phát hiện \(name) trên máy. Chế độ Tự động sẽ dùng nhân Antidetect C++.")
+                        } else {
+                            Text("Chưa thấy Fingerprint Chromium trong /Applications (chế độ Tự động sẽ chạy Google Chrome chuẩn + đồng bộ môi trường theo IP). Cài Fingerprint Chromium để tách biệt thêm vân tay phần cứng C++.")
+                        }
+                    }
+
+                    Section {
+                        HStack {
+                            Text("Mã vân tay (Seed)")
+                            Spacer()
+                            Text(String(p.fingerprint.seed)).monospacedDigit().foregroundStyle(.secondary)
+                            Button("Tạo mã mới") { p.fingerprint.seed = FingerprintConfig.randomSeed() }
+                        }
+                        Picker("Hệ điều hành", selection: $p.fingerprint.platform) {
+                            ForEach(PlatformKind.allCases, id: \.self) { item in
+                                Text(item.title).tag(item)
+                            }
+                        }
+                        Picker("Thương hiệu", selection: $p.fingerprint.brand) {
+                            ForEach(FingerprintConfig.supportedBrands, id: \.self) { brand in
+                                Text(brand).tag(brand)
+                            }
+                        }
+                        Picker("Số nhân CPU", selection: $p.fingerprint.hardwareConcurrency) {
+                            Text("Tự động theo Seed").tag(0)
+                            ForEach(FingerprintConfig.coreChoices.filter { $0 > 0 }, id: \.self) { cores in
+                                Text("\(cores) nhân").tag(cores)
+                            }
+                        }
+                    } header: {
+                        Text("Vân tay phần cứng (nhân Antidetect C++)")
+                    } footer: {
+                        Text("Mỗi profile có một Seed cố định tạo vân tay riêng cho Canvas, WebGL, Audio và Font. Hạn chế đổi Seed sau khi đã đăng nhập tài khoản.")
+                    }
+
+                    Section {
+                        Toggle("Tự động khớp Múi giờ theo IP của proxy", isOn: $p.fingerprint.autoGeo)
+                        if !p.fingerprint.autoGeo {
+                            HStack {
+                                TextField("Múi giờ", text: $p.fingerprint.manualTimezone, prompt: Text("America/New_York, Asia/Tokyo…"))
+                                Menu("Chọn nhanh") {
+                                    ForEach(GeoCatalog.commonTimezones, id: \.self) { tz in
+                                        Button(tz) { p.fingerprint.manualTimezone = tz }
+                                    }
+                                }.fixedSize()
+                            }
+                        } else if !p.geo.timezone.isEmpty {
+                            LabeledContent("Múi giờ đã đo") {
+                                Text([p.geo.countryCode, p.geo.timezone].filter { !$0.isEmpty }.joined(separator: " · "))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Toggle("Tự động khớp Ngôn ngữ web theo quốc gia IP", isOn: $p.fingerprint.autoLanguage)
+                        Toggle("Đồng bộ tọa độ Geolocation theo vị trí IP", isOn: $p.fingerprint.spoofGeolocation)
+                    } header: {
+                        Text("Đồng bộ môi trường theo IP (mọi nhân trình duyệt)")
+                    }
                 } else {
-                    Section("Khi mở Chrome") {
-                        TextField("Ngôn ngữ web", text: $p.language, prompt: Text("vi, en-US…"))
+                    Section("Khi mở trình duyệt") {
+                        TextField("Ngôn ngữ mặc định", text: $p.language, prompt: Text("vi, en-US…"))
                         TextField("Trang mở đầu", text: $p.pages, prompt: Text("Một URL trên mỗi dòng"), axis: .vertical).lineLimit(2...4)
                         folder("Tải xuống", path: $p.downloads, placeholder: "Thư mục riêng theo profile")
                     }
@@ -104,7 +183,7 @@ struct Editor: View {
                 }
             }.disabled(saving)
         }
-        .padding(22).frame(width: 590, height: 530)
+        .padding(22).frame(width: 630, height: 575)
         .onChange(of: p.proxy.scheme) { _, _ in syncPinAfterProxyEdit() }
         .onChange(of: p.proxy.host) { _, _ in syncPinAfterProxyEdit() }
         .onChange(of: p.proxy.port) { _, _ in syncPinAfterProxyEdit() }
@@ -133,6 +212,18 @@ struct Editor: View {
             syncPinAfterProxyEdit()
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+    private func pickBrowserApp() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application, .unixExecutable]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.treatsFilePackagesAsDirectories = false
+        if panel.runModal() == .OK, let url = panel.url {
+            p.fingerprint.customBrowserPath = url.path
         }
     }
     private func folder(_ label: String, path: Binding<String>, placeholder: String) -> some View {

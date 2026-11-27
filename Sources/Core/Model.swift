@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-public let currentWorkerVersion = 4
+public let currentWorkerVersion = 5
 
 public struct Problem: LocalizedError {
     public let errorDescription: String?
@@ -129,6 +129,8 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
     public var tags = ""
     public var note = ""
     public var proxy = ProxyConfig()
+    public var fingerprint = FingerprintConfig()
+    public var geo = GeoSnapshot()
     public var pinnedIP = ""
     public var lastIP = ""
     public var checkedAt: Date?
@@ -141,6 +143,36 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
     public var y = 48
     public var revision = UUID()
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedID = try c.decode(UUID.self, forKey: .id)
+        id = decodedID
+        name = try c.decode(String.self, forKey: .name)
+        group = try c.decodeIfPresent(String.self, forKey: .group) ?? ""
+        tags = try c.decodeIfPresent(String.self, forKey: .tags) ?? ""
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        proxy = try c.decode(ProxyConfig.self, forKey: .proxy)
+        if let fp = try c.decodeIfPresent(FingerprintConfig.self, forKey: .fingerprint) {
+            fingerprint = fp
+        } else {
+            var fp = FingerprintConfig()
+            fp.seed = FingerprintConfig.seedFromUUID(decodedID)
+            fingerprint = fp
+        }
+        geo = try c.decodeIfPresent(GeoSnapshot.self, forKey: .geo) ?? GeoSnapshot()
+        pinnedIP = try c.decodeIfPresent(String.self, forKey: .pinnedIP) ?? ""
+        lastIP = try c.decodeIfPresent(String.self, forKey: .lastIP) ?? ""
+        checkedAt = try c.decodeIfPresent(Date.self, forKey: .checkedAt)
+        language = try c.decodeIfPresent(String.self, forKey: .language) ?? "vi"
+        pages = try c.decodeIfPresent(String.self, forKey: .pages) ?? ""
+        downloads = try c.decodeIfPresent(String.self, forKey: .downloads) ?? ""
+        width = try c.decodeIfPresent(Int.self, forKey: .width) ?? 1200
+        height = try c.decodeIfPresent(Int.self, forKey: .height) ?? 800
+        x = try c.decodeIfPresent(Int.self, forKey: .x) ?? 40
+        y = try c.decodeIfPresent(Int.self, forKey: .y) ?? 48
+        revision = try c.decodeIfPresent(UUID.self, forKey: .revision) ?? UUID()
+    }
 
     public var urls: [String] {
         pages.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -159,6 +191,8 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
         copy.height = height
         copy.x = x
         copy.y = y
+        copy.fingerprint = fingerprint
+        copy.fingerprint.seed = FingerprintConfig.randomSeed()
         return copy
     }
 
@@ -184,11 +218,27 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
         }) else { throw Problem("Mỗi trang mở đầu cần một URL http hoặc https hợp lệ trên một dòng.") }
         guard (320...16000).contains(width), (240...16000).contains(height) else { throw Problem("Kiểm tra lại kích thước cửa sổ.") }
         guard downloads.isEmpty || downloads.hasPrefix("/") else { throw Problem("Hãy chọn thư mục bằng đường dẫn tuyệt đối.") }
+        fingerprint.customBrowserPath = fingerprint.customBrowserPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard fingerprint.customBrowserPath.isEmpty || fingerprint.customBrowserPath.hasPrefix("/") else {
+            throw Problem("Đường dẫn ứng dụng trình duyệt phải là đường dẫn tuyệt đối.")
+        }
+        guard FingerprintConfig.supportedBrands.contains(fingerprint.brand) else {
+            throw Problem("Thương hiệu trình duyệt không hợp lệ.")
+        }
+        guard fingerprint.hardwareConcurrency == 0 || (2...64).contains(fingerprint.hardwareConcurrency) else {
+            throw Problem("Số nhân CPU giả lập không hợp lệ.")
+        }
+        fingerprint.manualTimezone = fingerprint.manualTimezone.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fingerprint.autoGeo && !fingerprint.manualTimezone.isEmpty {
+            guard GeoCatalog.isValidTimezone(fingerprint.manualTimezone) else {
+                throw Problem("Múi giờ không hợp lệ, ví dụ America/New_York hoặc Asia/Tokyo.")
+            }
+        }
     }
 }
 
 public struct ProfileBackup: Sendable, Codable {
-    public var version = 1
+    public var version = 2
     public var exportedAt = Date()
     public var profiles: [Profile]
     public init(profiles: [Profile]) {
@@ -235,10 +285,23 @@ public struct Row: Sendable, Codable, Identifiable, Equatable {
     public var pending: Bool
     public var measured: String
     public var activeIP: String
+    public var activeEngine: String
     public var id: UUID { profile.id }
-    public init(_ profile: Profile, _ phase: Phase, _ message: String, _ pending: Bool, _ measured: String, _ activeIP: String) {
+    public init(_ profile: Profile, _ phase: Phase, _ message: String, _ pending: Bool, _ measured: String, _ activeIP: String, _ activeEngine: String = "") {
         self.profile = profile; self.phase = phase; self.message = message
         self.pending = pending; self.measured = measured; self.activeIP = activeIP
+        self.activeEngine = activeEngine
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        profile = try c.decode(Profile.self, forKey: .profile)
+        phase = try c.decode(Phase.self, forKey: .phase)
+        message = try c.decode(String.self, forKey: .message)
+        pending = try c.decode(Bool.self, forKey: .pending)
+        measured = try c.decode(String.self, forKey: .measured)
+        activeIP = try c.decode(String.self, forKey: .activeIP)
+        activeEngine = try c.decodeIfPresent(String.self, forKey: .activeEngine) ?? ""
     }
 }
 
@@ -262,10 +325,14 @@ public struct Request: Sendable, Codable {
 public struct Reply: Sendable, Codable {
     public var supportsHTTPProxy: Bool? = true
     public var workerVersion: Int? = currentWorkerVersion
+    public var antidetectAvailable: Bool?
+    public var antidetectName: String?
     public var rows: [Row]
     public var importedCount: Int?
     public var error: String?
-    public init(_ rows: [Row] = [], importedCount: Int? = nil, error: String? = nil) {
-        self.rows = rows; self.importedCount = importedCount; self.error = error
+    public init(_ rows: [Row] = [], importedCount: Int? = nil, antidetectAvailable: Bool? = nil, antidetectName: String? = nil, error: String? = nil) {
+        self.rows = rows; self.importedCount = importedCount
+        self.antidetectAvailable = antidetectAvailable; self.antidetectName = antidetectName
+        self.error = error
     }
 }

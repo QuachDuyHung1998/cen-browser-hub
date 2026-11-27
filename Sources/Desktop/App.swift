@@ -13,10 +13,10 @@ import Darwin
     var body: some Scene {
         Window("Cen Proxy", id: "profiles") {
             Home(model: model)
-                .frame(minWidth: 960, minHeight: 570)
+                .frame(minWidth: 980, minHeight: 580)
                 .task { await model.start() }
         }
-        .defaultSize(width: 1180, height: 740)
+        .defaultSize(width: 1200, height: 760)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Tạo profile") { model.editor = Profile() }.keyboardShortcut("n")
@@ -37,6 +37,8 @@ import Darwin
     @Published var alert: String?
     @Published var serviceError: String?
     @Published var outdatedWorker = false
+    @Published var antidetectAvailable = false
+    @Published var antidetectName: String?
     @Published var working = Set<UUID>()
     var starting = false
     private var pollingTask: Task<Void, Never>?
@@ -44,6 +46,13 @@ import Darwin
 
     func rpc(_ request: Request, socketPath: String = Paths.socket) async throws -> Reply {
         try await Task.detached(priority: .userInitiated) { try LocalIPC.call(request, socketPath: socketPath) }.value
+    }
+
+    private func ingest(_ reply: Reply) {
+        if rows != reply.rows { rows = reply.rows }
+        let avail = reply.antidetectAvailable ?? false
+        if antidetectAvailable != avail { antidetectAvailable = avail }
+        if antidetectName != reply.antidetectName { antidetectName = reply.antidetectName }
     }
 
     private func spawnWorker() async throws {
@@ -100,7 +109,7 @@ import Darwin
             while !Task.isCancelled {
                 do {
                     let reply = try await rpc(Request(.list))
-                    if rows != reply.rows { rows = reply.rows }
+                    ingest(reply)
                     let isCurrent = reply.supportsHTTPProxy == true && reply.workerVersion == currentWorkerVersion
                     if outdatedWorker != !isCurrent { outdatedWorker = !isCurrent }
                     let nextError: String? = isCurrent ? nil : outdatedWorkerMessage
@@ -137,7 +146,7 @@ import Darwin
             defer { working.remove(id) }
             do {
                 let reply = try await rpc(Request(action, id: id))
-                if rows != reply.rows { rows = reply.rows }
+                ingest(reply)
                 if let error = reply.error, !rows.contains(where: { $0.id == id && $0.message == error }) { alert = error }
             } catch { alert = error.localizedDescription }
         }
@@ -149,20 +158,20 @@ import Darwin
             defer { working.remove(id) }
             do {
                 let reply = try await rpc(Request(.delete, id: id, removeData: removeData))
-                if rows != reply.rows { rows = reply.rows }
+                ingest(reply)
                 if let error = reply.error { alert = error }
             } catch { alert = error.localizedDescription }
         }
     }
 
     func save(_ p: Profile, password: String?, openAfter: Bool) async throws {
-        if p.proxy.scheme == .http {
-            let capabilities = try await rpc(Request(.list))
-            guard capabilities.supportsHTTPProxy == true else { throw Problem(outdatedWorkerMessage) }
+        let capabilities = try await rpc(Request(.list))
+        guard capabilities.supportsHTTPProxy == true, capabilities.workerVersion == currentWorkerVersion else {
+            throw Problem(outdatedWorkerMessage)
         }
         let result = try await rpc(Request(.save, profile: p, password: password))
         if let error = result.error { throw Problem(error) }
-        if rows != result.rows { rows = result.rows }
+        ingest(result)
         editor = nil
         if openAfter { run(.open, id: p.id) }
     }
@@ -173,7 +182,7 @@ import Darwin
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "cenproxy-profiles.json"
         panel.title = "Xuất sao lưu profile"
-        panel.message = "Tệp sao lưu chứa cài đặt profile và proxy (không bao gồm mật khẩu)."
+        panel.message = "Tệp sao lưu chứa cài đặt profile, vân tay và proxy (không bao gồm mật khẩu)."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let data = try ProfileBackup(profiles: rows.map(\.profile)).encoded()
@@ -197,7 +206,7 @@ import Darwin
                 let incoming = try ProfileBackup.decode(data)
                 let reply = try await rpc(Request(.importProfiles, profiles: incoming))
                 if let error = reply.error { throw Problem(error) }
-                if rows != reply.rows { rows = reply.rows }
+                ingest(reply)
                 let count = reply.importedCount ?? incoming.count
                 alert = "Đã nhập thành công \(count) profile. Nếu proxy có xác thực Basic, hãy điền mật khẩu trong phần Sửa profile."
             } catch {
