@@ -14,13 +14,13 @@ sh scripts/package.sh
 
 ## Tạo và sử dụng profile
 
-1. Chọn **Tạo profile**, nhập tên. Nhóm, thẻ và ghi chú là tùy chọn.
+1. Chọn **Tạo profile**, nhập tên. Nhóm, thẻ phân loại và ghi chú là tùy chọn. Thẻ giúp tìm và lọc profile theo nhiều nhãn, phân cách bằng dấu phẩy.
 2. Trong **Proxy**, dán nhanh chuỗi `host:port:user:pass` hoặc `http://user:pass@host:port` rồi chọn **Điền**, hoặc nhập từng trường. Chọn **HTTP** cho `http://` (phổ biến nhất) và **HTTPS** cho `https://` (proxy bọc TLS).
 3. Trong **Chống phát hiện**:
    - **Nhân trình duyệt**: Mặc định ở chế độ **Tự động** (nếu máy có `Fingerprint Chromium.app` hoặc `Chromium.app` của Fingerprint-Chromium trong `/Applications`, app tự động dùng nhân Antidetect C++; nếu chưa cài sẽ chạy Google Chrome chuẩn). Cũng có thể chỉ định đường dẫn `.app` riêng.
    - **Mã vân tay (Seed)**: Mỗi profile được cấp sẵn một mã số riêng cố định để tạo vân tay phần cứng nhất quán qua các lần mở (khi nhân bản profile sẽ tự sinh Seed mới).
    - **Đồng bộ theo IP**: Khi bật tự động, ngay lúc đo IP qua proxy, ứng dụng ghi nhận quốc gia, múi giờ và tọa độ của IP để đồng bộ `Intl.DateTimeFormat`, `Date`, ngôn ngữ web và `Geolocation` cho toàn bộ tab của profile mà không tiêm mã JavaScript giả lập vào trang.
-4. Trong **Trình duyệt**, chọn ngôn ngữ mặc định, trang mở đầu (mỗi URL một dòng), vị trí, kích thước cửa sổ và thư mục tải xuống.
+4. Trong **Trình duyệt**, chọn ngôn ngữ web, trang mở đầu (mỗi URL một dòng), kích thước cửa sổ và thư mục tải xuống. Khi tự khớp ngôn ngữ theo IP đang bật, trường ngôn ngữ đóng vai trò dự phòng khi chưa xác định được quốc gia IP.
 
 Bấm **Lưu và kiểm tra IP** để đo IP và vị trí qua proxy, sau đó chọn **Lưu và mở**. **⌘Q** thoát cửa sổ quản lý trong khi tiến trình nền tiếp tục duy trì các phiên đang chạy.
 

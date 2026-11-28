@@ -30,13 +30,15 @@ struct Editor: View {
             }.pickerStyle(.segmented).labelsHidden()
             Form {
                 if tab == 0 {
-                    Section("Thông tin profile") {
+                    Section {
                         TextField("Tên profile", text: $p.name)
                         TextField("Nhóm", text: $p.group)
-                        TextField("Thẻ", text: $p.tags, prompt: Text("Phân cách bằng dấu phẩy"))
+                        TextField("Thẻ phân loại", text: $p.tags, prompt: Text("YouTube, đang làm, ưu tiên"))
+                            .help("Gắn nhiều nhãn để tìm và lọc profile trong màn hình quản lý.")
                         TextField("Ghi chú", text: $p.note, axis: .vertical).lineLimit(2...4)
+                    } footer: {
+                        Text("Thẻ dùng để tìm và lọc profile. Phân cách nhiều thẻ bằng dấu phẩy.")
                     }
-                    if isNew { Button("Tiếp tục đến proxy") { tab = 1 } }
                 } else if tab == 1 {
                     Section {
                         Picker("Kết nối", selection: $p.proxy.scheme) {
@@ -161,19 +163,22 @@ struct Editor: View {
                         Text("Đồng bộ môi trường theo IP (mọi nhân trình duyệt)")
                     }
                 } else {
+                    Section {
+                        TextField(p.fingerprint.autoLanguage ? "Ngôn ngữ dự phòng" : "Ngôn ngữ web",
+                                  text: $p.language, prompt: Text("vi, en-US…"))
+                    } footer: {
+                        if p.fingerprint.autoLanguage {
+                            Text("Tự khớp ngôn ngữ theo IP đang bật trong tab Chống phát hiện. Ngôn ngữ dự phòng dùng khi chưa xác định được quốc gia IP.")
+                        }
+                    }
                     Section("Khi mở trình duyệt") {
-                        TextField("Ngôn ngữ mặc định", text: $p.language, prompt: Text("vi, en-US…"))
                         TextField("Trang mở đầu", text: $p.pages, prompt: Text("Một URL trên mỗi dòng"), axis: .vertical).lineLimit(2...4)
                         folder("Tải xuống", path: $p.downloads, placeholder: "Thư mục riêng theo profile")
                     }
                     Section("Cửa sổ") {
                         HStack {
-                            TextField("Rộng", value: $p.width, format: .number.grouping(.never))
-                            TextField("Cao", value: $p.height, format: .number.grouping(.never))
-                        }
-                        HStack {
-                            TextField("Vị trí X", value: $p.x, format: .number.grouping(.never))
-                            TextField("Vị trí Y", value: $p.y, format: .number.grouping(.never))
+                            TextField("Rộng (px)", value: $p.width, format: .number.grouping(.never))
+                            TextField("Cao (px)", value: $p.height, format: .number.grouping(.never))
                         }
                     }
                 }

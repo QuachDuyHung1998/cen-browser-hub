@@ -7,7 +7,7 @@
     <key>CFBundleIdentifier</key><string>vn.cenproxy.desktop</string>
     <key>CFBundleExecutable</key><string>CenBrowserHub</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>8</string>
+    <key>CFBundleVersion</key><string>9</string>
     <key>CFBundleShortVersionString</key><string>1.4</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
