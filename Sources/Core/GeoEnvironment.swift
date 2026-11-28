@@ -66,6 +66,7 @@ public struct FingerprintConfig: Sendable, Codable, Equatable {
 }
 
 public struct GeoSnapshot: Sendable, Codable, Equatable {
+    public var sourceIP: String?
     public var timezone = ""
     public var countryCode = ""
     public var latitude: Double?

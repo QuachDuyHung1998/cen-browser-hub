@@ -4,9 +4,9 @@ import Security
 import Core
 
 final class BrowserTests {
-    @MainActor func testChromeProfilesThroughHTTPAndHTTPSProxies() async throws {
+    @MainActor func testChromeProfilesThroughHTTPAndHTTPSProxies(antidetect: Bool = false) async throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("cenproxy-test-\(UUID())")
+        let root = fm.temporaryDirectory.appendingPathComponent("cenbrowserhub-test-\(UUID())")
         try Paths.privateDirectory(root)
         let input = Pipe(), output = Pipe()
         let fixture = Process()
@@ -25,15 +25,16 @@ final class BrowserTests {
         let cert = try Data(contentsOf: root.appendingPathComponent("cert.der"))
         var browsers = [UUID: ChromePipe]()
         let db = try Storage(root: root.appendingPathComponent("db"))
-        let c = Coordinator(storage: db, makeBrowser: { p, port in
-            let dir = try ChromeLaunch.prepare(p, root: root, downloadsRoot: root.appendingPathComponent("downloads"))
+        let c = Coordinator(storage: db, makeBrowser: { p, port, probeDirectory in
+            let dir = try probeDirectory ?? ChromeLaunch.prepare(p, root: root, downloadsRoot: root.appendingPathComponent("downloads"))
             let env = GeoCatalog.resolveEnvironment(for: p)
+            let resolved = try ChromeLaunch.resolveBrowser(for: p)
+            try expectEqual(resolved.isAntidetect, antidetect)
             let args = ["--headless=new", "--disable-blink-features=AutomationControlled", "--ignore-certificate-errors-spki-list=\(spki)"] +
-                ChromeLaunch.arguments(profile: p, dir: dir, port: port, isAntidetect: false, environment: env)
-            let bin = try ChromeLaunch.binary()
-            let browser = try ChromePipe(binary: bin, arguments: args, timezone: env.timezone)
-            browsers[p.id] = browser
-            return (browser, ResolvedBrowser(executablePath: bin, displayName: "Google Chrome", isAntidetect: false))
+                ChromeLaunch.arguments(profile: p, dir: dir, port: port, isAntidetect: resolved.isAntidetect, environment: env)
+            let browser = try ChromePipe(binary: resolved.executablePath, arguments: args, timezone: env.timezone)
+            if probeDirectory == nil { browsers[p.id] = browser }
+            return (browser, resolved)
         }, makeRelay: { config, password in
             Relay(config: config, password: password) {
                 let tls = NWProtocolTLS.Options()
@@ -55,6 +56,7 @@ final class BrowserTests {
         func make(_ label: String, _ port: Int, _ scheme: ProxyScheme) async throws -> Profile {
             var p = Profile(); p.name = label; p.proxy.host = "127.0.0.1"; p.proxy.port = port; p.proxy.username = "tester"
             p.proxy.scheme = scheme
+            p.fingerprint.browser = antidetect ? .antidetect : .chrome
             p.pages = "https://web.cen.invalid/\(label)"
             let saved = await c.handle(Request(.save, profile: p, password: "secret"))
             try expectNil(saved.error)
@@ -69,6 +71,7 @@ final class BrowserTests {
             return (value["result"] as? [String: Any])?["value"]
         }
         let a = try await make("A", ports[0], .https), b = try await make("B", ports[1], .http)
+        var cleanupIDs = [a.id, b.id]
         do {
             async let openA = perform(.open, a.id)
             async let openB = perform(.open, b.id)
@@ -80,6 +83,40 @@ final class BrowserTests {
             try expectEqual(db.profiles.first { $0.id == b.id }?.pinnedIP, "192.0.2.2")
             try expectEqual(db.profiles.first { $0.id == a.id }?.geo.timezone, "America/New_York")
             try expectEqual(db.profiles.first { $0.id == b.id }?.geo.timezone, "Asia/Tokyo")
+            try expectEqual(try await eval(a, "window.firstRead") as? [String], ["en-US", "en-US", "en-US", "America/New_York"])
+            let jp = ["ja-JP", "ja-JP", "ja-JP", "Asia/Tokyo"]
+            try expectEqual(try await eval(b, "window.firstRead") as? [String], jp)
+            let chromeB = try required(browsers[b.id])
+            func verifyJapaneseTab(_ id: String) async throws {
+                let session = try await chromeB.session(for: id)
+                for _ in 0..<50 {
+                    let result = try await chromeB.call("Runtime.evaluate", ["expression": "window.firstRead", "returnByValue": true], session: session)
+                    if let observed = (result["result"] as? [String: Any])?["value"] as? [String] {
+                        try expectEqual(observed, jp)
+                        try await chromeB.call("Target.closeTarget", ["targetId": id])
+                        return
+                    }
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                }
+                let page = try await chromeB.targets().first { $0["targetId"] as? String == id }
+                let row = try required(c.rows().first { $0.id == b.id })
+                throw Problem("Thiếu kết quả ở \(page?["url"] as? String ?? id), trạng thái \(row.phase), \(row.message)")
+            }
+            try await verifyJapaneseTab(chromeB.newTab("https://web.cen.invalid/direct", background: true))
+            let parent = try required(try await chromeB.targets().first { ($0["url"] as? String)?.hasSuffix("/B") == true })
+            let parentSession = try await chromeB.session(for: try required(parent["targetId"] as? String))
+            try await chromeB.call("Runtime.evaluate", ["expression": "window.open('/popup'); true", "userGesture": true], session: parentSession)
+            var popup: String?
+            for _ in 0..<50 where popup == nil {
+                let pages = try await chromeB.targets()
+                popup = pages.first { ($0["url"] as? String)?.hasSuffix("/popup") == true }?["targetId"] as? String
+                if popup == nil { try await Task.sleep(nanoseconds: 100_000_000) }
+            }
+            try await verifyJapaneseTab(try required(popup))
+            try await chromeB.call("Browser.grantPermissions", ["origin": "https://web.cen.invalid", "permissions": ["geolocation"]])
+            let coords = try await eval(b, "new Promise(r => navigator.geolocation.getCurrentPosition(p => r([p.coords.latitude, p.coords.longitude]), () => r([]), {timeout: 3000}))") as? [Double]
+            let environment = GeoCatalog.resolveEnvironment(for: try required(db.profiles.first { $0.id == b.id }))
+            try expectEqual(coords, [try required(environment.latitude), try required(environment.longitude)])
 
             // Verify live Antidetect environment isolation across simultaneous profiles & stealth webdriver state.
             let tzA = try await eval(a, "Intl.DateTimeFormat().resolvedOptions().timeZone") as? String
@@ -129,14 +166,19 @@ final class BrowserTests {
             try Data(#"{"ip":"192.0.2.2"}"#.utf8).write(to: root.appendingPathComponent("ipA"))
             let collision = await c.handle(Request(.check, id: a.id))
             try expect(collision.error?.contains("thuộc profile") == true, collision.error ?? "missing collision")
-            try Data(#"{"ip":"192.0.2.7"}"#.utf8).write(to: root.appendingPathComponent("ipA"))
+            try Data(#"{"ip":"192.0.2.7","timezone":"Europe/Berlin","country":"DE","latitude":52.52,"longitude":13.4}"#.utf8).write(to: root.appendingPathComponent("ipA"))
             let mismatch = await c.handle(Request(.check, id: a.id))
             try expect(mismatch.error?.contains("Sai IP") == true)
+            try expectEqual(mismatch.rows.first { $0.id == a.id }?.profile.lastIP, "192.0.2.7")
+            try expectEqual(mismatch.rows.first { $0.id == a.id }?.profile.geo.countryCode, "US")
             try Data("invalid".utf8).write(to: root.appendingPathComponent("ipA"))
             let malformed = await c.handle(Request(.check, id: a.id))
             try expectPresent(malformed.error)
-            try Data(#"{"ip":"192.0.2.1","country":"US","timezone":"America/New_York"}"#.utf8).write(to: root.appendingPathComponent("ipA"))
-            _ = try await perform(.check, a.id)
+            try Data(#"{"ip":"192.0.2.1"}"#.utf8).write(to: root.appendingPathComponent("ipA"))
+            let recovered = try await perform(.check, a.id)
+            try expectEqual(recovered.profile.geo.countryCode, "US")
+            try expectEqual(recovered.profile.geo.timezone, "America/New_York")
+            try expectEqual(recovered.profile.geo.latitude, 40.7128)
             _ = await c.handle(Request(.close, id: a.id))
             for _ in 0..<80 where c.rows().first(where: { $0.id == a.id })?.phase != .stopped {
                 try await Task.sleep(nanoseconds: 50_000_000)
@@ -166,11 +208,25 @@ final class BrowserTests {
             try expectNil(deleted.error)
             try expectFalse(db.profiles.contains { $0.id == a.id })
             try expectFalse(fm.fileExists(atPath: profileADir.path))
+
+            // Both candidates see the same free IP before either user confirms it.
+            let one = try await make("C", ports[0], .https)
+            let two = try await make("D", ports[0], .https)
+            cleanupIDs += [one.id, two.id]
+            for id in [one.id, two.id] {
+                try expectEqual(try await perform(.open, id).phase, .awaitingPin)
+            }
+            async let firstPin = c.handle(Request(.pin, id: one.id))
+            async let secondPin = c.handle(Request(.pin, id: two.id))
+            let replies = await [firstPin, secondPin]
+            try expectEqual(replies.filter { $0.error == nil }.count, 1)
+            try expectEqual(replies.filter { $0.error?.contains("thuộc profile") == true }.count, 1)
+            try expectEqual(db.profiles.filter { $0.pinnedIP == "192.0.2.1" }.count, 1)
         } catch {
-            for id in [a.id, b.id] { _ = await c.handle(Request(.close, id: id)) }
+            for id in cleanupIDs { _ = await c.handle(Request(.close, id: id)) }
             throw error
         }
-        for id in [a.id, b.id] { _ = await c.handle(Request(.close, id: id)) }
+        for id in cleanupIDs { _ = await c.handle(Request(.close, id: id)) }
         for _ in 0..<50 where browsers.values.contains(where: { !$0.exited }) {
             try await Task.sleep(nanoseconds: 50_000_000)
         }

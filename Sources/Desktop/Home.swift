@@ -20,7 +20,7 @@ struct Home: View {
             let p = r.profile
             return (group == nil || group == p.group) && (tag.isEmpty || p.tagList.contains(tag)) &&
                 (status == nil || status == r.phase) && (search.isEmpty ||
-                [p.name, p.group, p.tags, p.proxy.host, p.pinnedIP, p.lastIP, p.geo.countryCode, p.geo.timezone].contains {
+                [p.name, p.group, p.tags, p.proxy.endpointLabel, p.pinnedIP, p.lastIP, p.geo.countryCode, p.geo.timezone].contains {
                     $0.localizedStandardContains(search)
                 })
         }
@@ -40,7 +40,7 @@ struct Home: View {
                 }
             }
             .listStyle(.sidebar)
-            .navigationTitle("Cen Proxy")
+            .navigationTitle("Cen Browser Hub")
             .navigationSplitViewColumnWidth(min: 155, ideal: 185)
         } detail: {
             VStack(alignment: .leading, spacing: 0) {
@@ -114,7 +114,7 @@ struct Home: View {
                         TableColumn("Profile") { r in
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(r.profile.name).fontWeight(.semibold)
-                                Text("\(r.profile.proxy.scheme.rawValue.uppercased()) · \(r.profile.proxy.host):\(r.profile.proxy.port)")
+                                Text(r.profile.proxy.endpointLabel)
                                     .font(.caption).foregroundStyle(.secondary)
                             }.padding(.vertical, 5)
                         }.width(min: 140, ideal: 195)
@@ -181,7 +181,7 @@ struct Home: View {
         .sheet(item: $model.editor) { profile in
             Editor(model: model, initial: profile, isNew: !model.rows.contains { $0.id == profile.id }, onSaved: { selected = profile.id })
         }
-        .alert("Cen Proxy", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
+        .alert("Cen Browser Hub", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
             Button("Đóng") { model.alert = nil }
         } message: { Text(model.alert ?? "") }
         .confirmationDialog("Đóng phiên trình duyệt của \(confirmingClose?.profile.name ?? "")?", isPresented: Binding(get: { confirmingClose != nil }, set: { if !$0 { confirmingClose = nil } }), titleVisibility: .visible, presenting: confirmingClose) { row in

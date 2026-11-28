@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-public let currentWorkerVersion = 5
+public let currentWorkerVersion = 8
 
 public struct Problem: LocalizedError {
     public let errorDescription: String?
@@ -22,7 +22,7 @@ public enum Phase: String, Sendable, Codable {
     }
 }
 
-public enum ProxyScheme: String, Sendable, Codable { case https, http }
+public enum ProxyScheme: String, Sendable, Codable { case https, http, openVPN = "openvpn" }
 
 public struct ProxyConfig: Sendable, Codable, Equatable {
     public var scheme = ProxyScheme.http
@@ -30,7 +30,21 @@ public struct ProxyConfig: Sendable, Codable, Equatable {
     public var port = 8080
     public var username = ""
     public var remember = false
+    public var ovpnPath = ""
     public init() {}
+
+    public func hasSameEndpoint(as other: ProxyConfig) -> Bool {
+        guard scheme == other.scheme, username == other.username else { return false }
+        if scheme == .openVPN { return ovpnPath == other.ovpnPath }
+        return host == other.host && port == other.port
+    }
+
+    public var endpointLabel: String {
+        if scheme == .openVPN {
+            return ovpnPath.isEmpty ? "OpenVPN · Chọn lại tệp .ovpn" : "OpenVPN · \(URL(fileURLWithPath: ovpnPath).lastPathComponent)"
+        }
+        return "\(scheme.rawValue.uppercased()) · \(host):\(port)"
+    }
 
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -40,6 +54,7 @@ public struct ProxyConfig: Sendable, Codable, Equatable {
         port = try fields.decode(Int.self, forKey: .port)
         username = try fields.decode(String.self, forKey: .username)
         remember = try fields.decode(Bool.self, forKey: .remember)
+        ovpnPath = try fields.decodeIfPresent(String.self, forKey: .ovpnPath) ?? ""
     }
 
     public static func parse(_ raw: String) throws -> (config: ProxyConfig, password: String?) {
@@ -47,7 +62,7 @@ public struct ProxyConfig: Sendable, Codable, Equatable {
         guard !text.isEmpty else { throw Problem("Nhập chuỗi proxy cần điền.") }
         let lower = text.lowercased()
         if lower.hasPrefix("socks") {
-            throw Problem("Cen Proxy chỉ hỗ trợ giao thức proxy HTTP hoặc HTTPS (không hỗ trợ SOCKS).")
+            throw Problem("Cen Browser Hub chỉ hỗ trợ giao thức proxy HTTP hoặc HTTPS (không hỗ trợ SOCKS).")
         }
         var config = ProxyConfig()
         var password: String?
@@ -56,7 +71,7 @@ public struct ProxyConfig: Sendable, Codable, Equatable {
             let normalized = lower.contains("://") ? text : "http://\(text)"
             guard let comp = URLComponents(string: normalized),
                   let rawScheme = comp.scheme?.lowercased(),
-                  let parsedScheme = ProxyScheme(rawValue: rawScheme),
+                  let parsedScheme = ProxyScheme(rawValue: rawScheme), parsedScheme != .openVPN,
                   let rawHost = comp.host, !rawHost.isEmpty,
                   let parsedPort = comp.port, (1...65535).contains(parsedPort),
                   comp.path.isEmpty || comp.path == "/",
@@ -161,6 +176,8 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
             fingerprint = fp
         }
         geo = try c.decodeIfPresent(GeoSnapshot.self, forKey: .geo) ?? GeoSnapshot()
+        // Earlier workers merged data from different exit IPs into the same snapshot.
+        if geo.sourceIP == nil { geo = GeoSnapshot() }
         pinnedIP = try c.decodeIfPresent(String.self, forKey: .pinnedIP) ?? ""
         lastIP = try c.decodeIfPresent(String.self, forKey: .lastIP) ?? ""
         checkedAt = try c.decodeIfPresent(Date.self, forKey: .checkedAt)
@@ -196,7 +213,7 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
         return copy
     }
 
-    public mutating func validate() throws {
+    public mutating func validate(allowMissingVPNFile: Bool = false) throws {
         name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { throw Problem("Nhập tên profile.") }
         proxy.host = proxy.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -204,8 +221,20 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
             proxy.host = String(proxy.host.dropFirst().dropLast())
         }
         let validHost = canonicalIP(proxy.host) != nil || proxy.host.range(of: #"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"#, options: .regularExpression) != nil
-        guard validHost, (1...65535).contains(proxy.port) else { throw Problem("Nhập tên máy chủ hoặc IP của proxy và cổng hợp lệ.") }
-        guard !proxy.username.contains(":"), !proxy.username.contains(where: \.isNewline) else { throw Problem("Tên đăng nhập proxy không hợp lệ.") }
+        if proxy.scheme == .openVPN {
+            guard (allowMissingVPNFile && proxy.ovpnPath.isEmpty) ||
+                    (proxy.ovpnPath.hasPrefix("/") && !proxy.ovpnPath.utf8.contains(0) &&
+                     URL(fileURLWithPath: proxy.ovpnPath).pathExtension.lowercased() == "ovpn") else {
+                throw Problem("Chọn tệp cấu hình OpenVPN (.ovpn) trên máy này.")
+            }
+            proxy.host = ""
+            proxy.port = 0
+        } else {
+            guard validHost, (1...65535).contains(proxy.port) else { throw Problem("Nhập tên máy chủ hoặc IP của proxy và cổng hợp lệ.") }
+            proxy.ovpnPath = ""
+        }
+        guard (proxy.scheme == .openVPN || !proxy.username.contains(":")),
+              !proxy.username.utf8.contains(0), !proxy.username.contains(where: \.isNewline) else { throw Problem("Tên đăng nhập không hợp lệ.") }
         pinnedIP = pinnedIP.trimmingCharacters(in: .whitespacesAndNewlines)
         if !pinnedIP.isEmpty {
             guard let ip = canonicalIP(pinnedIP) else { throw Problem("IP cố định không hợp lệ.") }
@@ -245,6 +274,8 @@ public struct ProfileBackup: Sendable, Codable {
         self.profiles = profiles.map { p in
             var clean = p
             clean.proxy.remember = false
+            clean.proxy.ovpnPath = ""
+            clean.fingerprint.customBrowserPath = ""
             return clean
         }
     }

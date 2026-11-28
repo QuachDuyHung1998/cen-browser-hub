@@ -40,9 +40,9 @@ static int local_socket(const char *path, int server) {
     errno = saved;
     return -1;
 }
-int cp_listen(const char *path) { return local_socket(path, 1); }
-int cp_connect(const char *path) { return local_socket(path, 0); }
-int cp_accept(int listener) {
+int cbh_listen(const char *path) { return local_socket(path, 1); }
+int cbh_connect(const char *path) { return local_socket(path, 0); }
+int cbh_accept(int listener) {
     int fd = accept(listener, NULL, NULL);
     if (fd < 0) return -1;
     if (!local_peer(fd)) { close(fd); errno = EACCES; return -1; }
@@ -51,7 +51,7 @@ int cp_accept(int listener) {
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     return fd;
 }
-int cp_read_all(int fd, void *buf, size_t len) {
+int cbh_read_all(int fd, void *buf, size_t len) {
     char *p = buf;
     while (len) {
         ssize_t n = read(fd, p, len);
@@ -61,7 +61,7 @@ int cp_read_all(int fd, void *buf, size_t len) {
     }
     return 0;
 }
-int cp_write_all(int fd, const void *buf, size_t len) {
+int cbh_write_all(int fd, const void *buf, size_t len) {
     const char *p = buf;
     while (len) {
         ssize_t n = write(fd, p, len);
@@ -73,7 +73,7 @@ int cp_write_all(int fd, const void *buf, size_t len) {
 }
 
 // Chrome reads NUL-framed CDP messages on fd 3 and answers on fd 4.
-int cp_chrome_spawn(const char *path, char *const argv[], char *const envp[], pid_t *pid, int *to_child, int *from_child) {
+int cbh_chrome_spawn(const char *path, char *const argv[], char *const envp[], pid_t *pid, int *to_child, int *from_child) {
     int inpipe[2], outpipe[2];
     if (pipe(inpipe) < 0) return errno;
     if (pipe(outpipe) < 0) {
@@ -105,7 +105,7 @@ int cp_chrome_spawn(const char *path, char *const argv[], char *const envp[], pi
     return err;
 }
 
-int cp_is_chrome_process(pid_t pid) {
+int cbh_is_chrome_process(pid_t pid) {
     if (pid <= 0 || kill(pid, 0) != 0) return 0;
     char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
     if (proc_pidpath(pid, path, sizeof(path)) <= 0) return 1;

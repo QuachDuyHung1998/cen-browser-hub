@@ -69,7 +69,7 @@ struct ProxyRequest {
     let tunnel: Bool
     let header: Data
 
-    init(_ data: Data, authorization: String?) throws {
+    init(_ data: Data, authorization: String?, originForm: Bool = false) throws {
         guard let text = String(data: data, encoding: .isoLatin1) else { throw Problem("Yêu cầu proxy không hợp lệ.") }
         let lines = text.components(separatedBy: "\r\n")
         let parts = (lines.first ?? "").split(separator: " ")
@@ -83,6 +83,11 @@ struct ProxyRequest {
         self.host = host
         self.port = url.port ?? (tunnel ? 443 : 80)
         var headers = [String(lines[0])]
+        if originForm && !tunnel {
+            var path = url.percentEncodedPath.isEmpty ? "/" : url.percentEncodedPath
+            if let query = url.percentEncodedQuery { path += "?" + query }
+            headers[0] = "\(parts[0]) \(path) \(parts[2])"
+        }
         for line in lines.dropFirst() where !line.isEmpty {
             guard let sep = line.firstIndex(of: ":"), !line.hasPrefix(" "), !line.hasPrefix("\t") else { throw Problem("Header không hợp lệ.") }
             let key = line[..<sep].lowercased()
@@ -153,8 +158,15 @@ final class Relay {
         return (headers.joined(separator: "\r\n") + "\r\n\r\n").data(using: .isoLatin1)!
     }
 
-    let upstream: NWEndpoint.Host
-    let port: NWEndpoint.Port
+    private let httpEndpoint: NWEndpoint?
+    let vpn: OpenVPNGateway?
+    var upstreamEndpoint: NWEndpoint? {
+        if let vpn {
+            guard let port = vpn.readyPort else { return nil }
+            return .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
+        }
+        return httpEndpoint
+    }
     let auth: String?
     let recheckCooldown: TimeInterval
     let transport: () -> NWParameters
@@ -170,10 +182,17 @@ final class Relay {
     var onFault: ((String) -> Void)?
     private var startup: CheckedContinuation<UInt16, Error>?
 
-    init(config: ProxyConfig, password: String?, recheckCooldown: TimeInterval = 45, tlsOptions: @escaping () -> NWProtocolTLS.Options = Relay.tlsOptions) {
-        upstream = NWEndpoint.Host(config.host)
-        port = NWEndpoint.Port(rawValue: UInt16(config.port))!
-        auth = config.username.isEmpty ? nil : Data("\(config.username):\(password ?? "")".utf8).base64EncodedString()
+    init(config: ProxyConfig, password: String?, recheckCooldown: TimeInterval = 45,
+         tlsOptions: @escaping () -> NWProtocolTLS.Options = Relay.tlsOptions) {
+        if config.scheme == .openVPN {
+            vpn = OpenVPNGateway(config: config, password: password)
+            httpEndpoint = nil
+            auth = nil
+        } else {
+            vpn = nil
+            httpEndpoint = .hostPort(host: NWEndpoint.Host(config.host), port: NWEndpoint.Port(rawValue: UInt16(config.port))!)
+            auth = config.username.isEmpty ? nil : Data("\(config.username):\(password ?? "")".utf8).base64EncodedString()
+        }
         self.recheckCooldown = recheckCooldown
         transport = {
             let tcp = NWProtocolTCP.Options()
@@ -194,6 +213,10 @@ final class Relay {
     }
 
     @MainActor func start() async throws -> UInt16 {
+        if let vpn {
+            vpn.onDisconnect = { [weak self] reason in self?.fault(reason) }
+            try await vpn.start()
+        }
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: params)
@@ -265,6 +288,7 @@ final class Relay {
     }
     func stop() {
         onFault = nil
+        vpn?.stop()
         fault("Đã đóng phiên.")
         listener?.cancel()
         listener = nil
@@ -312,7 +336,7 @@ private final class Flow {
         client.send(content: Data("HTTP/1.1 \(status)\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8), completion: .contentProcessed { [weak self] _ in self?.finish() })
     }
     private func connect(_ head: Data, _ extra: Data) {
-        guard let request = try? ProxyRequest(head, authorization: relay.auth) else { reject("400 Bad Request"); return }
+        guard let request = try? ProxyRequest(head, authorization: relay.auth, originForm: relay.vpn != nil) else { reject("400 Bad Request"); return }
         isProbe = request.tunnel && Relay.probeHosts.contains(request.host) && request.port == 443
         relay.admit(probe: isProbe) { [weak self] accepted in
             guard let self, !ended else { return }
@@ -322,7 +346,11 @@ private final class Flow {
     private func openUpstream(_ request: ProxyRequest, _ extra: Data) {
         initial = extra
         isTunnel = request.tunnel
-        let conn = NWConnection(host: relay.upstream, port: relay.port, using: relay.transport())
+        guard let endpoint = relay.upstreamEndpoint else {
+            relay.fault("OpenVPN chưa kết nối. Đóng và mở lại phiên nếu VPN đã dừng.")
+            return
+        }
+        let conn = NWConnection(to: endpoint, using: relay.transport())
         upstream = conn
         let deadline = DispatchWorkItem { [weak self] in
             guard let self, !ended else { return }
@@ -334,21 +362,9 @@ private final class Flow {
             guard let self, !ended else { return }
             switch state {
             case .ready:
-                timeout?.cancel()
-                conn.send(content: request.header, completion: .contentProcessed { [weak self] error in
-                    guard let self, !ended else { return }
-                    guard error == nil else { relay.fault("Không gửi được yêu cầu đến proxy."); return }
-                    let waitSeconds: Double = isTunnel ? 15 : 30
-                    let replyTimeout = DispatchWorkItem { [weak self] in
-                        guard let self, !ended else { return }
-                        if isProbe { finish() }
-                        else { relay.fault(isTunnel ? "Proxy không phản hồi yêu cầu mở đường hầm." : "Proxy không phản hồi yêu cầu HTTP đúng hạn.") }
-                    }
-                    timeout = replyTimeout
-                    DispatchQueue.main.asyncAfter(deadline: .now() + waitSeconds, execute: replyTimeout)
-                    if !isTunnel { forwardInitial() }
-                    readHeader(conn, buffer: Data()) { [weak self] header, rest in self?.response(header, rest) }
-                })
+                if relay.vpn != nil {
+                    Task { @MainActor in await self.openViaVPN(request, on: conn) }
+                } else { sendRequest(request, to: conn) }
             case .waiting(let error), .failed(let error):
                 if case .tls = error {
                     relay.fault("Bắt tay TLS với proxy thất bại. Nếu địa chỉ proxy bắt đầu bằng http://, chọn HTTP trong Sửa profile → Proxy. \(error.localizedDescription)")
@@ -359,6 +375,35 @@ private final class Flow {
             }
         }
         conn.start(queue: .main)
+    }
+    @MainActor private func openViaVPN(_ request: ProxyRequest, on conn: NWConnection) async {
+        do { try await SOCKSTunnel.connect(conn, to: request.host, port: request.port) }
+        catch {
+            if !ended {
+                timeout?.cancel()
+                reject("502 VPN connection failed")
+            }
+            return
+        }
+        guard !ended, relay.open || isProbe else { finish(); return }
+        if isTunnel { response(Data("HTTP/1.1 200 OK".utf8), Data()) }
+        else { sendRequest(request, to: conn) }
+    }
+    private func sendRequest(_ request: ProxyRequest, to conn: NWConnection) {
+        timeout?.cancel()
+        conn.send(content: request.header, completion: .contentProcessed { [weak self] error in
+            guard let self, !ended else { return }
+            guard error == nil else { relay.fault("Không gửi được yêu cầu đến proxy."); return }
+            let deadline = DispatchWorkItem { [weak self] in
+                guard let self, !ended else { return }
+                if isProbe { finish() }
+                else { relay.fault("Proxy không phản hồi yêu cầu đúng hạn.") }
+            }
+            timeout = deadline
+            DispatchQueue.main.asyncAfter(deadline: .now() + (isTunnel ? 15 : 30), execute: deadline)
+            if !isTunnel { forwardInitial() }
+            readHeader(conn, buffer: Data()) { [weak self] head, rest in self?.response(head, rest) }
+        })
     }
     private func response(_ head: Data, _ extra: Data) {
         timeout?.cancel()

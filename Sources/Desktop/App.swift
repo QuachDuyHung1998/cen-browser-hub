@@ -4,14 +4,14 @@ import UniformTypeIdentifiers
 import Core
 import Darwin
 
-@main struct CenProxyApp: App {
+@main struct CenBrowserHubApp: App {
     @StateObject var model = Dashboard()
     init() {
         signal(SIGPIPE, SIG_IGN)
         NSApplication.shared.setActivationPolicy(.regular)
     }
     var body: some Scene {
-        Window("Cen Proxy", id: "profiles") {
+        Window("Cen Browser Hub", id: "profiles") {
             Home(model: model)
                 .frame(minWidth: 980, minHeight: 580)
                 .task { await model.start() }
@@ -56,10 +56,10 @@ import Darwin
     }
 
     private func spawnWorker() async throws {
-        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/CenProxyWorker")
-        let sibling = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("CenProxyWorker")
+        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/CenBrowserHubWorker")
+        let sibling = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("CenBrowserHubWorker")
         let url = FileManager.default.isExecutableFile(atPath: bundled.path) ? bundled : sibling
-        guard let url else { throw Problem("Không tìm thấy CenProxyWorker.") }
+        guard let url else { throw Problem("Không tìm thấy CenBrowserHubWorker.") }
         let worker = Process()
         worker.executableURL = url
         worker.standardInput = FileHandle.nullDevice
@@ -164,11 +164,15 @@ import Darwin
         }
     }
 
-    func save(_ p: Profile, password: String?, openAfter: Bool) async throws {
+    private func requireCurrentWorker() async throws {
         let capabilities = try await rpc(Request(.list))
         guard capabilities.supportsHTTPProxy == true, capabilities.workerVersion == currentWorkerVersion else {
             throw Problem(outdatedWorkerMessage)
         }
+    }
+
+    func save(_ p: Profile, password: String?, openAfter: Bool) async throws {
+        try await requireCurrentWorker()
         let result = try await rpc(Request(.save, profile: p, password: password))
         if let error = result.error { throw Problem(error) }
         ingest(result)
@@ -180,7 +184,7 @@ import Darwin
         guard !rows.isEmpty else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
-        panel.nameFieldStringValue = "cenproxy-profiles.json"
+        panel.nameFieldStringValue = "cen-browser-hub-profiles.json"
         panel.title = "Xuất sao lưu profile"
         panel.message = "Tệp sao lưu chứa cài đặt profile, vân tay và proxy (không bao gồm mật khẩu)."
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -204,11 +208,12 @@ import Darwin
             do {
                 let data = try Data(contentsOf: url)
                 let incoming = try ProfileBackup.decode(data)
+                try await requireCurrentWorker()
                 let reply = try await rpc(Request(.importProfiles, profiles: incoming))
                 if let error = reply.error { throw Problem(error) }
                 ingest(reply)
                 let count = reply.importedCount ?? incoming.count
-                alert = "Đã nhập thành công \(count) profile. Nếu proxy có xác thực Basic, hãy điền mật khẩu trong phần Sửa profile."
+                alert = "Đã nhập \(count) profile. Trong phần Sửa profile, hãy chọn lại tệp .ovpn, trình duyệt riêng và nhập lại mật khẩu nếu cần."
             } catch {
                 alert = "Không nhập được tệp cấu hình: \(error.localizedDescription)"
             }

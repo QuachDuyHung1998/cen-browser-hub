@@ -32,6 +32,17 @@ func required<T>(_ value: T?, file: StaticString = #fileID, line: Int = #line) t
     @MainActor static func main() async {
         signal(SIGPIPE, SIG_IGN)
         do {
+            if CommandLine.arguments.contains("--fingerprint-only") {
+                try await FingerprintTests.run()
+                return
+            }
+            if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--openvpn-fixture" {
+                try await OpenVPNTests.live(profilePath: CommandLine.arguments[2], spki: CommandLine.arguments[3])
+                print("PASS OpenVPN handshake, tunnel DNS, Chrome HTTPS and HTTP, pinned IP, disconnect isolation and session close")
+                return
+            }
+            try OpenVPNTests.configuration()
+            try ProfileTests().testProductDirectoryAfterRename()
             try ProfileTests().testIPAndHostValidation()
             try ProfileTests().testProxySchemeCompatibility()
             try ProfileTests().testQuickProxyParsing()
@@ -40,13 +51,22 @@ func required<T>(_ value: T?, file: StaticString = #fileID, line: Int = #line) t
             try ProfileTests().testGeoEnvironmentAndAntidetectValidation()
             try await StorageTests().testPersistAndReserve()
             try await StorageTests().testDeleteAndImportProfiles()
+            try StorageTests().testGeoCacheAndPinOwnership()
+            try StorageTests().testBrowserRecognition()
             try StorageTests().testOnlyUpstreamReceivesConfiguredBasic()
             try StorageTests().testNonTunnelResponseForcesClose()
             try StorageTests().testRecheckCooldown()
             try StorageTests().testAntidetectArgumentsAndProbeParsing()
-            print("PASS profile validation, antidetect model, geo resolution, backup/import, delete and proxy headers")
-            try await BrowserTests().testChromeProfilesThroughHTTPAndHTTPSProxies()
-            print("PASS Chrome antidetect timezone/locale sync, webdriver stealth, probe failover, uploads and cleanup")
+            print("PASS profile validation, browser recognition, IP-scoped geo cache, backup/import, delete and proxy headers")
+            let antidetect = CommandLine.arguments.contains("--antidetect")
+            if antidetect {
+                let browser = try ChromeLaunch.resolveBrowser(for: Profile())
+                try expect(browser.isAntidetect, "Auto mode must select the installed Fingerprint Chromium")
+                print("PASS automatic detection: \(browser.displayName), \(browser.executablePath)")
+            }
+            try await BrowserTests().testChromeProfilesThroughHTTPAndHTTPSProxies(antidetect: antidetect)
+            print("PASS Chrome first-request language, popup, timezone and coordinates, concurrent pinning, probe failover, uploads and cleanup")
+            if antidetect { try await FingerprintTests.run() }
         } catch {
             FileHandle.standardError.write(Data("FAIL \(error.localizedDescription)\n".utf8))
             exit(1)

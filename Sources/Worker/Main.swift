@@ -13,7 +13,7 @@ import Bridge
             guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else { return }
             _ = unlink(Paths.socket)
             let controller = Coordinator(storage: try Storage())
-            let socket = cp_listen(Paths.socket)
+            let socket = cbh_listen(Paths.socket)
             guard socket >= 0 else { throw Problem("Không tạo được cổng điều khiển nội bộ.") }
             controller.onShutdown = {
                 Darwin.close(socket)
@@ -22,7 +22,7 @@ import Bridge
             }
             DispatchQueue.global(qos: .userInitiated).async {
                 while true {
-                    let fd = cp_accept(socket)
+                    let fd = cbh_accept(socket)
                     if fd < 0 { if errno == EINTR { continue }; break }
                     DispatchQueue.global(qos: .userInitiated).async {
                         do {

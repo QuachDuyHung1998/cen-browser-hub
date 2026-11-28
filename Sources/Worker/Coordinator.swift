@@ -6,6 +6,7 @@ import Core
     var profile: Profile
     let relay: Relay
     var browser: ChromePipe?
+    var launchLanguage = ""
     var engineName = ""
     var phase = Phase.checking
     var message = ""
@@ -24,7 +25,7 @@ import Core
     let storage: Storage
     private var sessions = [UUID: Session]()
     private var endedMessages = [UUID: String]()
-    typealias Launcher = @MainActor (Profile, UInt16) throws -> (ChromePipe, ResolvedBrowser)
+    typealias Launcher = @MainActor (Profile, UInt16, URL?) throws -> (ChromePipe, ResolvedBrowser)
     typealias RelayFactory = (ProxyConfig, String?) -> Relay
     typealias DataCleaner = @MainActor (UUID) throws -> Void
     private let makeBrowser: Launcher
@@ -32,12 +33,13 @@ import Core
     private let cleanData: DataCleaner
     var onShutdown: (() -> Void)?
 
-    init(storage: Storage, makeBrowser: @escaping Launcher = { profile, port in
+    init(storage: Storage, makeBrowser: @escaping Launcher = { profile, port, probeDirectory in
         let resolved = try ChromeLaunch.resolveBrowser(for: profile)
-        let dir = try ChromeLaunch.prepare(profile)
+        let dir = try probeDirectory ?? ChromeLaunch.prepare(profile)
         let env = GeoCatalog.resolveEnvironment(for: profile)
         let args = ChromeLaunch.arguments(profile: profile, dir: dir, port: port, isAntidetect: resolved.isAntidetect, environment: env)
-        let pipe = try ChromePipe(binary: resolved.executablePath, arguments: args, timezone: env.timezone)
+        let mode = probeDirectory == nil ? [] : ["--headless=new"]
+        let pipe = try ChromePipe(binary: resolved.executablePath, arguments: mode + args, timezone: env.timezone)
         return (pipe, resolved)
     }, makeRelay: @escaping RelayFactory = { Relay(config: $0, password: $1) }, cleanData: @escaping DataCleaner = {
         try ChromeLaunch.removeData(for: $0)
@@ -122,13 +124,40 @@ import Core
             try cleanData(id)
         }
     }
+    private func measureBeforeLaunch(_ s: Session, port: UInt16) async throws {
+        // Chromium sends the first navigation request before a new target receives CDP settings.
+        // Measure through the locked relay using a disposable profile, then write native preferences.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("CenBrowserHub-Probe-\(UUID())")
+        try Paths.privateDirectory(dir)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (probe, _) = try makeBrowser(s.profile, port, dir)
+        let epoch = s.relay.generation
+        let result: Result<ProbeResult, Error>
+        do { result = .success(try await probe.measureProbe(relay: s.relay, preferredIP: s.profile.pinnedIP)) }
+        catch { result = .failure(error) }
+        await probe.close()
+        while !probe.exited { try await Task.sleep(nanoseconds: 50_000_000) }
+        guard sessions[s.profile.id] === s, s.phase != .closing, s.relay.generation == epoch else {
+            throw Problem(s.message.isEmpty ? "Phiên hoặc đường truyền vừa thay đổi." : s.message)
+        }
+        try accept(result.get(), for: s, expected: s.profile.pinnedIP, pin: false)
+    }
     private func launch(_ s: Session) async throws {
-        let profile = s.profile
         let port = try await s.relay.start()
-        guard sessions[profile.id] === s, s.phase != .closing else { throw Problem("Phiên đã đóng.") }
-        let (chrome, resolved) = try makeBrowser(profile, port)
+        guard sessions[s.profile.id] === s, s.phase != .closing else { throw Problem("Phiên đã đóng.") }
+        let hasPinnedCountry = !s.profile.pinnedIP.isEmpty && s.profile.geo.sourceIP == s.profile.pinnedIP && !s.profile.geo.countryCode.isEmpty
+        if s.profile.fingerprint.autoLanguage && !hasPinnedCountry {
+            try await measureBeforeLaunch(s, port: port)
+        }
+        let profile = s.profile
+        let (chrome, resolved) = try makeBrowser(profile, port, nil)
+        s.launchLanguage = GeoCatalog.resolveEnvironment(for: profile).acceptLanguage
         s.browser = chrome
         s.engineName = resolved.displayName
+        chrome.onEnvironmentError = { [weak s] message in
+            guard let s, s.phase != .closing else { return }
+            s.relay.fault(message)
+        }
         chrome.onExit = { [weak self, weak s] in
             guard let self, let s, sessions[profile.id] === s else { return }
             if s.phase == .checking { endedMessages[profile.id] = "Trình duyệt đã thoát trong lúc khởi động hoặc kiểm tra." }
@@ -148,7 +177,7 @@ import Core
             }
         }
         s.initialTarget = targets.first(where: { $0["url"] as? String == "about:blank" })?["targetId"] as? String
-        await chrome.applyEnvironment(GeoCatalog.resolveEnvironment(for: s.profile))
+        try await chrome.applyEnvironment(GeoCatalog.resolveEnvironment(for: s.profile))
     }
     private func operate(_ action: Action, profile: Profile) async throws {
         let s: Session
@@ -187,46 +216,30 @@ import Core
         s.phase = .checking
         s.message = ""
         do {
+            let epoch = s.relay.generation
             if fresh { try await launch(s) }
             guard let chrome = s.browser else { throw Problem("Trình duyệt chưa sẵn sàng.") }
-            let epoch = s.relay.generation
-            let probe = try await chrome.measureProbe(relay: s.relay, preferredIP: s.profile.pinnedIP)
-            let measured = probe.ip
+            // A cold, unpinned profile already has a candidate from the disposable browser.
+            // Confirmation always measures again in the actual browser before releasing traffic.
+            if !fresh || s.measured.isEmpty || !s.profile.pinnedIP.isEmpty {
+                let probe = try await chrome.measureProbe(relay: s.relay, preferredIP: s.profile.pinnedIP)
+                guard sessions[profile.id] === s, s.phase != .closing, s.relay.generation == epoch else {
+                    throw Problem(s.message.isEmpty ? "Đường truyền vừa thay đổi. Hãy thử lại." : s.message)
+                }
+                let expected = pinning ? expectedCandidate : s.profile.pinnedIP
+                try accept(probe, for: s, expected: expected, pin: pinning)
+            }
+            try await applyVerifiedEnvironment(s, chrome)
             guard sessions[profile.id] === s, s.phase != .closing, s.relay.generation == epoch else {
-                throw Problem(s.message.isEmpty ? "Đường truyền vừa thay đổi. Hãy thử lại." : s.message)
+                throw Problem(s.message.isEmpty ? "Phiên hoặc đường truyền vừa thay đổi." : s.message)
             }
-            s.measured = measured
-            let updatedGeo = try storage.record(id: profile.id, measured: measured, pin: false, geo: probe.geo)
-            s.profile.geo = updatedGeo
-            if let latest = storage.profiles.first(where: { $0.id == profile.id }) {
-                s.profile.revision = latest.revision
-            }
-            do {
-                try storage.checkUnique(measured, for: profile.id, reserved: reserved)
-                let expected = s.profile.pinnedIP.isEmpty ? (pinning ? expectedCandidate : "") : s.profile.pinnedIP
-                guard expected.isEmpty || measured == expected else { throw Problem("Sai IP. Dự kiến \(expected), đo được \(measured).") }
-            } catch { s.relay.fault(error.localizedDescription); throw error }
-            await chrome.applyEnvironment(GeoCatalog.resolveEnvironment(for: s.profile))
             if s.profile.pinnedIP.isEmpty {
-                if !pinning {
-                    s.candidate = measured
-                    s.phase = .awaitingPin
-                    let geoSummary = [updatedGeo.countryCode, updatedGeo.timezone].filter { !$0.isEmpty }.joined(separator: " · ")
-                    s.message = geoSummary.isEmpty
-                        ? "IP của proxy là \(measured). Chọn Lưu và mở để dùng IP này."
-                        : "IP của proxy là \(measured) (\(geoSummary)). Chọn Lưu và mở để dùng IP này."
-                    return
-                }
-                guard let current = storage.profiles.first(where: { $0.id == profile.id }), !pending(current, s) else {
-                    throw Problem("Cấu hình đã thay đổi. Đóng và mở lại phiên.")
-                }
-                let pinnedGeo = try storage.record(id: profile.id, measured: measured, pin: true, geo: probe.geo)
-                s.profile.geo = pinnedGeo
-                s.profile.pinnedIP = measured
-                if let latest = storage.profiles.first(where: { $0.id == profile.id }) {
-                    s.profile.revision = latest.revision
-                }
-                s.candidate = ""
+                s.candidate = s.measured
+                s.phase = .awaitingPin
+                let location = [s.profile.geo.countryCode, s.profile.geo.timezone].filter { !$0.isEmpty }.joined(separator: " · ")
+                let detail = location.isEmpty ? "" : " (\(location))"
+                s.message = "IP của profile là \(s.measured)\(detail). Chọn Lưu và mở để dùng IP này."
+                return
             }
             s.relay.allow()
             s.phase = .ready
@@ -245,22 +258,44 @@ import Core
             throw Problem(s.message.isEmpty ? error.localizedDescription : s.message)
         }
     }
+    private func accept(_ probe: ProbeResult, for s: Session, expected: String, pin: Bool) throws {
+        s.measured = probe.ip
+        if pin {
+            guard let current = storage.profiles.first(where: { $0.id == s.profile.id }), !pending(current, s) else {
+                throw Problem("Cấu hình đã thay đổi. Đóng và mở lại phiên.")
+            }
+        }
+        do {
+            s.profile.geo = try storage.record(for: s.profile, measured: probe.ip, expected: expected,
+                                              pin: pin, geo: probe.geo, reserved: reserved)
+            if pin {
+                s.profile.pinnedIP = probe.ip
+                s.candidate = ""
+            }
+        } catch {
+            s.relay.fault(error.localizedDescription)
+            throw error
+        }
+    }
+    private func applyVerifiedEnvironment(_ s: Session, _ browser: ChromePipe) async throws {
+        let env = GeoCatalog.resolveEnvironment(for: s.profile)
+        guard env.acceptLanguage == s.launchLanguage else {
+            let message = "Ngôn ngữ theo IP vừa thay đổi. Đóng và mở lại phiên để cập nhật ngôn ngữ cho mọi yêu cầu."
+            s.relay.fault(message)
+            throw Problem(message)
+        }
+        try await browser.applyEnvironment(env)
+    }
     private func verifyReplacement(_ s: Session) async {
         defer { s.checkingReplacement = false }
         guard let browser = s.browser else { s.relay.holdNew(); return }
         let epoch = s.relay.generation
         do {
             let probe = try await browser.measureProbe(relay: s.relay, preferredIP: s.profile.pinnedIP)
-            let ip = probe.ip
             guard sessions[s.profile.id] === s, s.phase != .closing, epoch == s.relay.generation else { return }
-            s.measured = ip
-            let updatedGeo = try storage.record(id: s.profile.id, measured: ip, pin: false, geo: probe.geo)
-            s.profile.geo = updatedGeo
-            do {
-                try storage.checkUnique(ip, for: s.profile.id, reserved: reserved)
-                guard ip == s.profile.pinnedIP else { throw Problem("Sai IP. Dự kiến \(s.profile.pinnedIP), đo được \(ip).") }
-            } catch { s.relay.fault(error.localizedDescription); return }
-            await browser.applyEnvironment(GeoCatalog.resolveEnvironment(for: s.profile))
+            try accept(probe, for: s, expected: s.profile.pinnedIP, pin: false)
+            try await applyVerifiedEnvironment(s, browser)
+            guard sessions[s.profile.id] === s, s.phase != .closing, epoch == s.relay.generation else { return }
             s.phase = .ready
             s.message = ""
             s.relay.allow()

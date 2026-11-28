@@ -10,7 +10,7 @@ final class StorageTests {
         a.name = "A"; a.proxy.host = "proxy.example"; a.proxy.username = "demo"
         let secret = UUID().uuidString
         try store.save(a, newPassword: secret, reserved: [:])
-        try store.record(id: a.id, measured: "192.0.2.1", pin: true, geo: GeoSnapshot(timezone: "America/New_York", countryCode: "US"))
+        try store.record(for: a, measured: "192.0.2.1", expected: "", pin: true, geo: GeoSnapshot(timezone: "America/New_York", countryCode: "US"), reserved: [:])
         a = try required(store.profiles.first)
         try expectEqual(a.geo.timezone, "America/New_York")
         try expectEqual(try store.password(a), secret)
@@ -38,6 +38,7 @@ final class StorageTests {
         var a = Profile()
         a.name = "Origin"; a.proxy.host = "a.example"; a.proxy.port = 8080; a.pinnedIP = "192.0.2.10"
         a.proxy.username = "alice"
+        a.fingerprint.customBrowserPath = "/System/Applications/Calculator.app"
         try store.save(a, newPassword: "pw", reserved: [:])
 
         let imported = try store.importProfiles([a], reserved: [:])
@@ -47,10 +48,71 @@ final class StorageTests {
         try expectDifferent(store.profiles[0].fingerprint.seed, store.profiles[1].fingerprint.seed)
         try expectEqual(store.profiles[0].pinnedIP, "192.0.2.10")
         try expectEqual(store.profiles[1].pinnedIP, "")
+        try expectEqual(store.profiles[1].fingerprint.customBrowserPath, "")
+        try expectEqual(store.profiles[0].fingerprint.customBrowserPath, a.fingerprint.customBrowserPath)
 
         try store.delete(id: a.id)
         try expectEqual(store.profiles.count, 1)
         try expectThrows(try store.password(a))
+    }
+
+    @MainActor func testGeoCacheAndPinOwnership() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try Storage(root: root)
+        var a = Profile()
+        a.name = "A"
+        a.proxy.host = "proxy.example"
+        try store.save(a, newPassword: nil, reserved: [:])
+        var b = a.duplicate()
+        b.proxy = a.proxy
+        try store.save(b, newPassword: nil, reserved: [:])
+        let us = GeoSnapshot(timezone: "America/New_York", countryCode: "US", latitude: 40.7, longitude: -74)
+        let ip = "192.0.2.1", other = "192.0.2.2"
+        try store.record(for: a, measured: ip, expected: "", pin: false, geo: us, reserved: [:])
+        let changed = try store.record(for: a, measured: other, expected: "", pin: true, geo: GeoSnapshot(), reserved: [:])
+        try expectEqual(changed.sourceIP, other)
+        try expect(changed.countryCode.isEmpty && changed.timezone.isEmpty && changed.latitude == nil)
+        try expectThrows(try store.record(for: b, measured: other, expected: "", pin: true, geo: us, reserved: [:]))
+        try expectThrows(try store.record(for: b, measured: ip, expected: "", pin: true, geo: us, reserved: [a.id: ip]))
+        try expectEqual(try Storage(root: root).profiles.first { $0.id == b.id }?.pinnedIP, "")
+    }
+
+    @MainActor func testBrowserRecognition() throws {
+        var p = Profile()
+        p.fingerprint.customBrowserPath = "/System/Applications/Calculator.app"
+        try expectThrows(try ChromeLaunch.resolveBrowser(for: p))
+        p.fingerprint.customBrowserPath = "/usr/bin/true"
+        try expectThrows(try ChromeLaunch.resolveBrowser(for: p))
+        p.fingerprint.customBrowserPath = try ChromeLaunch.binary()
+        try expectFalse(try ChromeLaunch.resolveBrowser(for: p).isAntidetect)
+        p.fingerprint.browser = .antidetect
+        try expectThrows(try ChromeLaunch.resolveBrowser(for: p))
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let app = root.appendingPathComponent("Fingerprint Chromium.app")
+        let contents = app.appendingPathComponent("Contents")
+        let macOS = contents.appendingPathComponent("MacOS")
+        let framework = contents.appendingPathComponent("Frameworks/Chromium Framework.framework")
+        let resources = framework.appendingPathComponent("Resources")
+        try fm.createDirectory(at: macOS, withIntermediateDirectories: true)
+        try fm.createDirectory(at: resources, withIntermediateDirectories: true)
+        let info = ["CFBundlePackageType": "APPL", "CFBundleIdentifier": "org.chromium.Chromium", "CFBundleExecutable": "Chromium"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0).write(to: contents.appendingPathComponent("Info.plist"))
+        let executable = macOS.appendingPathComponent("Chromium")
+        let library = framework.appendingPathComponent("Chromium Framework")
+        for file in [executable, library] {
+            try Data("fixture".utf8).write(to: file)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        }
+        try Data().write(to: resources.appendingPathComponent("chrome_100_percent.pak"))
+        p.fingerprint.customBrowserPath = app.path
+        p.fingerprint.browser = .auto
+        try expectFalse(try ChromeLaunch.resolveBrowser(for: p).isAntidetect)
+        try Data("\0fingerprint\0fingerprint-platform\0fingerprint-brand\0fingerprint-hardware-concurrency\0".utf8).write(to: library)
+        try expect(try ChromeLaunch.resolveBrowser(for: p).isAntidetect)
     }
 
     func testOnlyUpstreamReceivesConfiguredBasic() throws {

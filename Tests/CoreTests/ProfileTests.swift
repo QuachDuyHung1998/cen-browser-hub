@@ -2,6 +2,19 @@ import Foundation
 import Core
 
 final class ProfileTests {
+    func testProductDirectoryAfterRename() throws {
+        let fm = FileManager.default
+        let parent = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: parent) }
+        let current = parent.appendingPathComponent("CenBrowserHub", isDirectory: true)
+        let previous = parent.appendingPathComponent("CenProxy", isDirectory: true)
+        try expectEqual(Paths.productDirectory(in: parent), current)
+        try fm.createDirectory(at: previous, withIntermediateDirectories: true)
+        try expectEqual(Paths.productDirectory(in: parent), previous)
+        try fm.createDirectory(at: current, withIntermediateDirectories: false)
+        try expectEqual(Paths.productDirectory(in: parent), current)
+    }
+
     func testProxySchemeCompatibility() throws {
         let decoder = JSONDecoder()
         let legacy = Data(#"{"host":"proxy.example","port":6014,"username":"demo","remember":false}"#.utf8)
@@ -24,6 +37,12 @@ final class ProfileTests {
         let decoded2 = try decoder.decode(Profile.self, from: legacyProfileJSON)
         try expectEqual(decoded1.fingerprint.seed, decoded2.fingerprint.seed)
         try expect(decoded1.fingerprint.seed >= 100_000)
+        var old = try required(try JSONSerialization.jsonObject(with: legacyProfileJSON) as? [String: Any])
+        old["pinnedIP"] = "192.0.2.1"
+        old["geo"] = ["countryCode": "DE", "timezone": "Europe/Berlin"]
+        let migrated = try decoder.decode(Profile.self, from: JSONSerialization.data(withJSONObject: old))
+        try expectEqual(migrated.geo, GeoSnapshot())
+        try expectEqual(migrated.pinnedIP, "192.0.2.1")
     }
 
     func testQuickProxyParsing() throws {

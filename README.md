@@ -1,12 +1,12 @@
-# Cen Proxy
+# Cen Browser Hub
 
-Ứng dụng macOS quản lý các profile trình duyệt độc lập có proxy HTTP/HTTPS, IP cố định riêng và cơ chế chống phát hiện (Antidetect) kết hợp hai lớp:
+Ứng dụng macOS quản lý các profile trình duyệt độc lập có proxy HTTP/HTTPS hoặc OpenVPN, IP cố định riêng và cơ chế chống phát hiện (Antidetect) kết hợp hai lớp:
 1. **Đồng bộ môi trường theo vị trí IP** (Múi giờ POSIX + CDP, Ngôn ngữ `Locale`/`Accept-Language` và tọa độ `Geolocation`) trên cả Google Chrome chuẩn lẫn nhân Antidetect.
 2. **Tách biệt vân tay phần cứng tầng C++** (Canvas, WebGL, AudioContext, ClientRects, Font, CPU, Hệ điều hành) theo hạt giống (`Seed`) cố định cho từng profile khi cài thêm nhân **Fingerprint Chromium**.
 
 ## Mở ứng dụng
 
-Trên Mac Apple Silicon chạy macOS 14 trở lên, cài **Google Chrome** (hoặc thêm **Fingerprint Chromium** vào `/Applications` nếu cần tách biệt vân tay phần cứng C++) rồi mở **dist/Cen Proxy.app**. Có thể kéo ứng dụng vào `/Applications`. Nếu cần tự build từ mã nguồn:
+Trên Mac Apple Silicon chạy macOS 14 trở lên, cài **Google Chrome** (hoặc thêm **Fingerprint Chromium** vào `/Applications` nếu cần tách biệt vân tay phần cứng C++) rồi mở **dist/Cen Browser Hub.app**. Có thể kéo ứng dụng vào `/Applications`. Nếu cần tự build từ mã nguồn:
 
 ~~~sh
 sh scripts/package.sh
@@ -24,6 +24,18 @@ sh scripts/package.sh
 
 Bấm **Lưu và kiểm tra IP** để đo IP và vị trí qua proxy, sau đó chọn **Lưu và mở**. **⌘Q** thoát cửa sổ quản lý trong khi tiến trình nền tiếp tục duy trì các phiên đang chạy.
 
+Sau khi nhập bản sao lưu, hãy chọn lại ứng dụng trình duyệt riêng trong **Sửa profile → Chống phát hiện** nếu cần. Nếu lần đo chỉ trả về địa chỉ IP, Cen Browser Hub chỉ dùng lại vị trí đã xác minh cho chính IP đó.
+
+### Dùng tệp OpenVPN cho một profile
+
+1. Mở **Tạo profile** hoặc **Sửa profile**, vào **Proxy → OpenVPN** rồi bấm **Chọn tệp .ovpn…**.
+2. Nếu nhà cung cấp VPN cấp tên đăng nhập và mật khẩu, nhập cả hai vào form. Nếu dùng chứng chỉ, để trống tên đăng nhập. Giữ tệp cấu hình và các tệp chứng chỉ, khóa mà nó tham chiếu ở vị trí ban đầu.
+3. Với profile mới, bấm **Lưu và kiểm tra IP**. Với profile vừa sửa, bấm **Lưu**, đóng phiên cũ nếu đang chạy, rồi chọn **Kiểm tra IP**. Đối chiếu IP hiển thị với IP mong đợi trước khi chọn **Lưu và mở**.
+
+Mỗi phiên mở một đường hầm riêng và gửi yêu cầu web cùng truy vấn DNS của các trang qua đường hầm đó. Chrome đang mở bên ngoài Cen Browser Hub tiếp tục sử dụng kết nối mạng hiện tại. Khi phát hiện VPN ngắt, Cen Browser Hub chặn lưu lượng của phiên. Khi đóng phiên, ứng dụng cũng đóng đường hầm.
+
+Bản Apple Silicon đóng gói sẵn OvpnLane. Người dùng có thể mở profile trực tiếp mà không cần chạy OpenVPN Connect, Docker hoặc cấp quyền quản trị. Dùng cấu hình OpenVPN kiểu TUN. TAP, đăng nhập SSO qua trình duyệt, MFA tương tác và khóa riêng yêu cầu nhập cụm mật khẩu chưa được hỗ trợ. Khi nhập bản sao lưu, hãy chọn lại tệp và nhập lại mật khẩu nếu có. [OvpnLane v0.0.5](https://github.com/debba/ovpnlane/releases/tag/v0.0.5)
+
 ## Kiểm thử
 
 ~~~sh
@@ -31,6 +43,18 @@ sh scripts/test.sh
 ~~~
 
 Bộ kiểm thử chạy tự động với hai phiên trình duyệt headless, kiểm tra tách chuỗi proxy, sao lưu/nhập, sinh mã vân tay riêng khi nhân bản, cờ khởi chạy Antidetect C++, đồng bộ múi giờ và ngôn ngữ thực tế theo IP proxy, không lộ cờ `navigator.webdriver`, tách cookie, dự phòng dịch vụ đo IP, ngắt truyền tải khi lỗi mạng và dọn dữ liệu khi xóa profile.
+
+Khi đã cài Fingerprint Chromium, chạy lệnh dưới đây để kiểm tra tự nhận diện, hai profile qua proxy và dấu vân tay trên các cửa sổ trình duyệt tạm. Phép đo so sánh hai Seed, lặp lại cùng Seed sau khi mở lại, và kiểm tra lựa chọn hệ điều hành, thương hiệu cùng số nhân CPU.
+
+~~~sh
+sh scripts/test.sh --antidetect
+~~~
+
+Để kiểm tra OpenVPN đầu cuối, chạy lệnh bên dưới khi bộ kiểm thử trên đã hoàn tất và Docker Desktop đang chạy. Lệnh dựng máy chủ VPN cục bộ có DNS và trang HTTP/HTTPS riêng, ngắt máy chủ để kiểm tra cơ chế chặn, rồi dọn môi trường thử nghiệm.
+
+~~~sh
+python3 Tests/check_openvpn.py
+~~~
 
 ### Nghiệm thu với hai proxy thật
 
@@ -44,4 +68,6 @@ Mở đường dẫn do máy chủ in ra trên cả hai profile để đối chi
 
 Giao diện SwiftUI giao tiếp với tiến trình nền qua Unix socket riêng tư của tài khoản macOS hiện tại. Mỗi phiên dùng thư mục dữ liệu, cổng proxy loopback, biến môi trường múi giờ và đường ống DevTools riêng, đồng thời tắt QUIC, dự đoán DNS nền, Chrome Sync và UDP ngoài proxy.
 
-Thông tin profile nằm ở **~/Library/Application Support/CenProxy/profiles.json**, dữ liệu trình duyệt nằm trong **Profiles** cùng thư mục.
+Trên máy cài mới, danh sách profile nằm ở `~/Library/Application Support/CenBrowserHub/profiles.json`, dữ liệu trình duyệt ở thư mục `Profiles` bên cạnh và tệp tải xuống mặc định ở `~/Downloads/CenBrowserHub/<ID profile>/`.
+
+Khi nâng cấp từ **Cen Proxy**, ứng dụng tự dùng lại các thư mục `CenProxy` đã có trong Application Support và Downloads. Bạn có thể mở lại các profile hiện tại và nhập các bản sao lưu JSON cũ.

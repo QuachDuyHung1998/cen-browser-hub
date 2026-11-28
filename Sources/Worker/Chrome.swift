@@ -12,20 +12,26 @@ struct ResolvedBrowser: Sendable {
 
 @MainActor final class ChromePipe {
     typealias Object = [String: Any]
+    private struct CommandError: LocalizedError {
+        let message: String
+        var errorDescription: String? { "Trình duyệt từ chối thao tác trên tab. \(message)" }
+    }
     private let writer: FileHandle
     private let reader: FileHandle
-    private let output = DispatchQueue(label: "cenproxy.cdp.write")
+    private let output = DispatchQueue(label: "cenbrowserhub.cdp.write")
     private var buffer = Data()
     private var counter = 0
     private var pending = [Int: CheckedContinuation<Object, Error>]()
     private var targetSessions = [String: String]()
     private var sessionTypes = [String: String]()
     private var configuredSessions = [String: BrowserEnvironment]()
+    private var configuring = [String: Task<Void, Error>]()
     private var currentEnvironment: BrowserEnvironment?
     private var autoAttachEnabled = false
     private(set) var exited = false
     let pid: pid_t
     var onExit: (() -> Void)?
+    var onEnvironmentError: ((String) -> Void)?
 
     init(binary: String, arguments: [String], timezone: String? = nil) throws {
         var pid: pid_t = 0
@@ -42,7 +48,7 @@ struct ResolvedBrowser: Sendable {
 
         let err = args.withUnsafeBufferPointer { argBuf in
             envList.withUnsafeBufferPointer { envBuf in
-                cp_chrome_spawn(binary, argBuf.baseAddress, envBuf.baseAddress, &pid, &input, &output)
+                cbh_chrome_spawn(binary, argBuf.baseAddress, envBuf.baseAddress, &pid, &input, &output)
             }
         }
         guard err == 0 else { throw Problem("Không mở được trình duyệt: \(String(cString: strerror(err)))") }
@@ -88,7 +94,9 @@ struct ResolvedBrowser: Sendable {
             guard let object = (try? JSONSerialization.jsonObject(with: frame)) as? Object else { continue }
             if let id = object["id"] as? Int {
                 guard let cont = pending.removeValue(forKey: id) else { continue }
-                if object["error"] != nil { cont.resume(throwing: Problem("Trình duyệt từ chối thao tác trên tab. Hãy thử lại.")) }
+                if let error = object["error"] as? Object {
+                    cont.resume(throwing: CommandError(message: error["message"] as? String ?? ""))
+                }
                 else { cont.resume(returning: object["result"] as? Object ?? [:]) }
             } else if let method = object["method"] as? String {
                 handleEvent(method, params: object["params"] as? Object ?? [:])
@@ -106,16 +114,25 @@ struct ResolvedBrowser: Sendable {
                 targetSessions[targetId] = sessionId
             }
             sessionTypes[sessionId] = type
-            if let env = currentEnvironment {
-                Task { @MainActor [weak self] in
-                    await self?.configureSession(sessionId, targetType: type, env: env)
+            let waiting = params["waitingForDebugger"] as? Bool == true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await configureSession(sessionId)
+                } catch {
+                    if sessionTypes[sessionId] != nil && !disconnected {
+                        onEnvironmentError?("Không áp dụng được cấu hình cho tab mới. \(error.localizedDescription)")
+                    }
+                }
+                if waiting {
+                    _ = try? await call("Runtime.runIfWaitingForDebugger", session: sessionId, timeout: 3)
                 }
             }
         case "Target.detachedFromTarget":
             guard let sessionId = params["sessionId"] as? String else { return }
             configuredSessions.removeValue(forKey: sessionId)
             sessionTypes.removeValue(forKey: sessionId)
-            if let targetId = params["targetId"] as? String {
+            if let targetId = params["targetId"] as? String, targetSessions[targetId] == sessionId {
                 targetSessions.removeValue(forKey: targetId)
             } else {
                 targetSessions = targetSessions.filter { $0.value != sessionId }
@@ -181,55 +198,81 @@ struct ResolvedBrowser: Sendable {
         } else {
             s = try await attach(target)
         }
-        if let env = currentEnvironment {
-            await configureSession(s, targetType: sessionTypes[s] ?? "page", env: env)
-        }
+        try await configureSession(s)
         return s
     }
-    func applyEnvironment(_ env: BrowserEnvironment) async {
+    func applyEnvironment(_ env: BrowserEnvironment) async throws {
         currentEnvironment = env
         if !autoAttachEnabled {
+            try await call("Target.setAutoAttach", ["autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true], timeout: 5)
             autoAttachEnabled = true
-            _ = try? await call("Target.setAutoAttach", ["autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true], timeout: 5)
         }
-        if let pages = try? await targets() {
-            for page in pages {
-                if let targetId = page["targetId"] as? String {
-                    _ = try? await session(for: targetId)
+        for page in try await targets() {
+            if let id = page["targetId"] as? String {
+                do { _ = try await session(for: id) }
+                catch {
+                    if try await targets().contains(where: { $0["targetId"] as? String == id }) { throw error }
                 }
             }
         }
-        for (sessionId, type) in Array(sessionTypes) {
-            await configureSession(sessionId, targetType: type, env: env)
+        for (id, type) in Array(sessionTypes) where type != "page" {
+            do { try await configureSession(id) }
+            catch { if sessionTypes[id] != nil { throw error } }
         }
     }
-    private func configureSession(_ sessionId: String, targetType: String, env: BrowserEnvironment) async {
+    private func configureSession(_ sessionId: String) async throws {
+        while let type = sessionTypes[sessionId], let env = currentEnvironment, configuredSessions[sessionId] != env {
+            if let task = configuring[sessionId] {
+                try await task.value
+                continue
+            }
+            let task = Task { @MainActor in
+                defer { configuring[sessionId] = nil }
+                try await installEnvironment(env, sessionId: sessionId, targetType: type)
+                if sessionTypes[sessionId] != nil { configuredSessions[sessionId] = env }
+            }
+            configuring[sessionId] = task
+            try await task.value
+        }
+    }
+    private func installEnvironment(_ env: BrowserEnvironment, sessionId: String, targetType: String) async throws {
+        // Emulation methods on pages also apply to their in-process frames.
+        // Non-page targets support different subsets of the protocol.
+        guard ["page", "iframe"].contains(targetType) else {
+            if !env.timezone.isEmpty || configuredSessions[sessionId]?.timezone.isEmpty == false {
+                _ = try? await call("Emulation.setTimezoneOverride", ["timezoneId": env.timezone], session: sessionId, timeout: 3)
+            }
+            return
+        }
         let previous = configuredSessions[sessionId]
-        guard previous != env else { return }
-        configuredSessions[sessionId] = env
-
         if previous != nil && previous?.timezone != env.timezone && !(previous?.timezone.isEmpty ?? true) {
-            _ = try? await call("Emulation.setTimezoneOverride", ["timezoneId": ""], session: sessionId, timeout: 3)
+            try await call("Emulation.setTimezoneOverride", ["timezoneId": ""], session: sessionId, timeout: 3)
         }
         if !env.timezone.isEmpty && previous?.timezone != env.timezone {
-            _ = try? await call("Emulation.setTimezoneOverride", ["timezoneId": env.timezone], session: sessionId, timeout: 3)
+            do { try await call("Emulation.setTimezoneOverride", ["timezoneId": env.timezone], session: sessionId, timeout: 3) }
+            catch let error as CommandError where error.message == "Timezone override is already in effect" &&
+                configuredSessions.values.contains(where: { $0.timezone == env.timezone }) {
+                // A same-process popup inherits the existing renderer override.
+            }
         }
-
-        guard ["page", "iframe"].contains(targetType) else { return }
 
         if previous != nil && previous?.locale != env.locale {
-            _ = try? await call("Emulation.setLocaleOverride", [:], session: sessionId, timeout: 3)
+            try await call("Emulation.setLocaleOverride", [:], session: sessionId, timeout: 3)
         }
         if !env.locale.isEmpty && previous?.locale != env.locale {
-            _ = try? await call("Emulation.setLocaleOverride", ["locale": env.locale], session: sessionId, timeout: 3)
+            do { try await call("Emulation.setLocaleOverride", ["locale": env.locale], session: sessionId, timeout: 3) }
+            catch let error as CommandError where error.message == "Another locale override is already in effect" &&
+                configuredSessions.values.contains(where: { $0.locale == env.locale }) {
+                // The shared renderer already has this profile's locale.
+            }
         }
 
         if let lat = env.latitude, let lon = env.longitude {
             if previous?.latitude != lat || previous?.longitude != lon || previous?.accuracy != env.accuracy {
-                _ = try? await call("Emulation.setGeolocationOverride", ["latitude": lat, "longitude": lon, "accuracy": env.accuracy], session: sessionId, timeout: 3)
+                try await call("Emulation.setGeolocationOverride", ["latitude": lat, "longitude": lon, "accuracy": env.accuracy], session: sessionId, timeout: 3)
             }
         } else if previous?.latitude != nil {
-            _ = try? await call("Emulation.clearGeolocationOverride", [:], session: sessionId, timeout: 3)
+            try await call("Emulation.clearGeolocationOverride", [:], session: sessionId, timeout: 3)
         }
     }
     func focus(_ target: String) async throws {
@@ -250,7 +293,7 @@ struct ResolvedBrowser: Sendable {
         let startEpoch = relay.generation
         let target = try await newTab("about:blank", background: true)
         do {
-            let s = try await attach(target)
+            let s = try await session(for: target)
             try await call("Network.enable", session: s)
             try await call("Network.setCacheDisabled", ["cacheDisabled": true], session: s)
             try await call("Network.setBypassServiceWorker", ["bypass": true], session: s)
@@ -344,41 +387,57 @@ enum ChromeLaunch {
         return args
     }
 
-    static func binary() throws -> String {
+    @MainActor static func binary() throws -> String {
         let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome")
             ?? URL(fileURLWithPath: "/Applications/Google Chrome.app")
-        guard let path = Bundle(url: url)?.executableURL?.path, FileManager.default.isExecutableFile(atPath: path) else {
+        guard let browser = inspectCandidate(url) else {
             throw Problem("Hãy cài Google Chrome hoặc Fingerprint Chromium vào thư mục Applications.")
         }
-        return path
+        return browser.executablePath
     }
 
-    private static func inspectCandidate(_ url: URL, allowGoogleChrome: Bool) -> ResolvedBrowser? {
-        let fm = FileManager.default
-        if url.pathExtension == "app" || (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-            guard let bundle = Bundle(url: url),
-                  let exec = bundle.executableURL?.path,
-                  fm.isExecutableFile(atPath: exec) else { return nil }
-            let bundleID = bundle.bundleIdentifier ?? ""
-            let isGoogle = bundleID == "com.google.Chrome"
-            if isGoogle && !allowGoogleChrome { return nil }
-            let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-                ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
-                ?? url.deletingPathExtension().lastPathComponent
-            return ResolvedBrowser(executablePath: exec, displayName: isGoogle ? "Google Chrome" : "\(name) (Antidetect)", isAntidetect: !isGoogle)
-        } else if fm.isExecutableFile(atPath: url.path) {
-            let isGoogle = url.path.contains("Google Chrome.app")
-            if isGoogle && !allowGoogleChrome { return nil }
-            return ResolvedBrowser(executablePath: url.path, displayName: isGoogle ? "Google Chrome" : "\(url.lastPathComponent) (Antidetect)", isAntidetect: !isGoogle)
-        }
-        return nil
+    // Dashboard polls every second. Reinspect a framework only after its file changes.
+    @MainActor private static var fingerprintSupport = [String: (inode: UInt64, size: UInt64, modified: Date, supported: Bool)]()
+    @MainActor private static func supportsFingerprint(_ framework: URL) -> Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: framework.path),
+              let inode = attributes[.systemFileNumber] as? NSNumber,
+              let size = attributes[.size] as? NSNumber,
+              let modified = attributes[.modificationDate] as? Date else { return false }
+        if let old = fingerprintSupport[framework.path], old.inode == inode.uint64Value,
+           old.size == size.uint64Value, old.modified == modified { return old.supported }
+        guard let binary = try? Data(contentsOf: framework, options: .alwaysMapped) else { return false }
+        let switches = ["fingerprint", "fingerprint-platform", "fingerprint-brand", "fingerprint-hardware-concurrency"]
+        let supported = switches.allSatisfy { binary.range(of: Data(("\0" + $0 + "\0").utf8)) != nil }
+        fingerprintSupport[framework.path] = (inode.uint64Value, size.uint64Value, modified, supported)
+        return supported
     }
 
-    static func detectAntidetect() -> ResolvedBrowser? {
+    @MainActor private static func inspectCandidate(_ url: URL) -> ResolvedBrowser? {
+        let selected = url.standardizedFileURL.resolvingSymlinksInPath()
+        // Accept an existing saved executable path only if it is the main executable of a browser bundle.
+        let app = selected.pathExtension == "app" ? selected : selected.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        guard app.pathExtension == "app", let bundle = Bundle(url: app),
+              let executable = bundle.executableURL?.resolvingSymlinksInPath(),
+              selected == app || executable.path == selected.path,
+              executable.deletingLastPathComponent().path == app.appendingPathComponent("Contents/MacOS").path,
+              FileManager.default.isExecutableFile(atPath: executable.path) else { return nil }
+        let name = executable.lastPathComponent
+        let frameworkName = "\(name) Framework"
+        let framework = app.appendingPathComponent("Contents/Frameworks/\(frameworkName).framework")
+        let library = framework.appendingPathComponent(frameworkName).resolvingSymlinksInPath()
+        guard FileManager.default.isExecutableFile(atPath: library.path),
+              FileManager.default.fileExists(atPath: framework.appendingPathComponent("Resources/chrome_100_percent.pak").path) else { return nil }
+        let supported = bundle.bundleIdentifier != "com.google.Chrome" && supportsFingerprint(library)
+        let title = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? name
+        return ResolvedBrowser(executablePath: executable.path, displayName: supported ? "\(title) (Antidetect)" : title, isAntidetect: supported)
+    }
+
+    @MainActor static func detectAntidetect() -> ResolvedBrowser? {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let candidates: [URL] = [
             Paths.root.appendingPathComponent("Browser/Fingerprint Chromium.app"),
             Paths.root.appendingPathComponent("Browser/Chromium.app"),
+            Paths.root.appendingPathComponent("Browser/CloakBrowser.app"),
             URL(fileURLWithPath: "/Applications/Fingerprint Chromium.app"),
             home.appendingPathComponent("Applications/Fingerprint Chromium.app"),
             URL(fileURLWithPath: "/Applications/CloakBrowser.app"),
@@ -387,18 +446,21 @@ enum ChromeLaunch {
             home.appendingPathComponent("Applications/Chromium.app")
         ]
         for candidate in candidates {
-            if let found = inspectCandidate(candidate, allowGoogleChrome: false) {
+            if let found = inspectCandidate(candidate), found.isAntidetect {
                 return found
             }
         }
         return nil
     }
 
-    static func resolveBrowser(for profile: Profile) throws -> ResolvedBrowser {
+    @MainActor static func resolveBrowser(for profile: Profile) throws -> ResolvedBrowser {
         let custom = profile.fingerprint.customBrowserPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if !custom.isEmpty {
-            guard let found = inspectCandidate(URL(fileURLWithPath: custom), allowGoogleChrome: true) else {
-                throw Problem("Không mở được trình duyệt tại đường dẫn: \(custom)")
+            guard let found = inspectCandidate(URL(fileURLWithPath: custom)) else {
+                throw Problem("Hãy chọn ứng dụng Chrome hoặc Chromium hợp lệ tại đường dẫn \(custom).")
+            }
+            guard profile.fingerprint.browser != .antidetect || found.isAntidetect else {
+                throw Problem("Ứng dụng đã chọn thiếu hỗ trợ Fingerprint Chromium. Hãy chọn nhân tương thích hoặc đổi chế độ trình duyệt.")
             }
             return found
         }
@@ -421,13 +483,13 @@ enum ChromeLaunch {
         if let target = try? fm.destinationOfSymbolicLink(atPath: lockPath),
            let dash = target.lastIndex(of: "-"),
            let pid = Int32(target[target.index(after: dash)...]),
-           cp_is_chrome_process(pid) != 0 {
+           cbh_is_chrome_process(pid) != 0 {
             // Chrome owns stale-lock recovery. Never edit its preferences while it is running.
             throw Problem("Thư mục profile đang được trình duyệt sử dụng. Hãy đóng đúng phiên đó rồi thử lại.")
         }
         let sub = dir.appendingPathComponent("Default")
         try Paths.privateDirectory(sub)
-        let downloads = p.downloads.isEmpty ? downloadsRoot.appendingPathComponent("CenProxy/\(p.id.uuidString)") : URL(fileURLWithPath: p.downloads)
+        let downloads = p.downloads.isEmpty ? Paths.productDirectory(in: downloadsRoot).appendingPathComponent(p.id.uuidString) : URL(fileURLWithPath: p.downloads)
         try fm.createDirectory(at: downloads, withIntermediateDirectories: true)
         let prefs = sub.appendingPathComponent("Preferences")
         var obj: [String: Any] = [:]
@@ -458,7 +520,7 @@ enum ChromeLaunch {
         if fm.fileExists(atPath: dir.path) {
             try fm.removeItem(at: dir)
         }
-        let defaultDownloads = downloadsRoot.appendingPathComponent("CenProxy/\(id.uuidString)")
+        let defaultDownloads = Paths.productDirectory(in: downloadsRoot).appendingPathComponent(id.uuidString)
         if let items = try? fm.contentsOfDirectory(atPath: defaultDownloads.path), items.isEmpty {
             try? fm.removeItem(at: defaultDownloads)
         }

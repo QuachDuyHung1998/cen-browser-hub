@@ -28,7 +28,7 @@ import Core
     func password(_ profile: Profile) throws -> String? {
         guard !profile.proxy.username.isEmpty else { return nil }
         if let value = temporary[profile.id] { return value }
-        guard let id = image.secrets[profile.id] else { throw Problem("Nhập mật khẩu proxy trong phần sửa profile.") }
+        guard let id = image.secrets[profile.id] else { throw Problem("Nhập lại mật khẩu trong phần Sửa profile → Proxy.") }
         var query = key(id)
         query[kSecReturnData as String] = true
         var result: CFTypeRef?
@@ -44,8 +44,10 @@ import Core
         let old = profiles.first { $0.id == p.id }
         guard old == nil || old?.revision == p.revision else { throw Problem("Profile vừa được sửa. Mở lại biểu mẫu để dùng cấu hình mới.") }
         try checkUnique(p.pinnedIP, for: p.id, reserved: reserved)
-        // Only keep credentials and cached geo snapshot for the same server and username.
-        let sameIdentity = old.map { $0.proxy.host == p.proxy.host && $0.proxy.port == p.proxy.port && $0.proxy.username == p.proxy.username } ?? false
+        let sameIdentity = old.map {
+            if p.proxy.scheme == .openVPN || $0.proxy.scheme == .openVPN { return p.proxy.hasSameEndpoint(as: $0.proxy) }
+            return $0.proxy.host == p.proxy.host && $0.proxy.port == p.proxy.port && $0.proxy.username == p.proxy.username
+        } ?? false
         var next = image
         let oldKey = next.secrets[p.id]
         let reuse = sameIdentity && newPassword == nil && p.proxy.remember && oldKey != nil && !p.proxy.username.isEmpty
@@ -58,7 +60,7 @@ import Core
                 if let newPassword { value = newPassword }
                 else if sameIdentity, let old { value = try password(old) }
                 else { value = nil }
-                guard let value else { throw Problem("Nhập mật khẩu cho proxy này.") }
+                guard let value else { throw Problem("Nhập mật khẩu cho kết nối này.") }
                 if p.proxy.remember {
                     let id = UUID()
                     var item = key(id)
@@ -70,9 +72,13 @@ import Core
                 } else { memory = value }
             } else { p.proxy.remember = false }
         }
-        p.geo = sameIdentity ? (old?.geo ?? p.geo) : GeoSnapshot()
-        p.lastIP = sameIdentity ? (old?.lastIP ?? "") : ""
-        p.checkedAt = sameIdentity ? old?.checkedAt : nil
+        let sameEndpoint = old?.proxy.hasSameEndpoint(as: p.proxy) == true
+        p.geo = GeoSnapshot()
+        if sameEndpoint, let previous = old?.geo, p.pinnedIP.isEmpty || previous.sourceIP == p.pinnedIP {
+            p.geo = previous
+        }
+        p.lastIP = sameEndpoint ? (old?.lastIP ?? "") : ""
+        p.checkedAt = sameEndpoint ? old?.checkedAt : nil
         p.revision = UUID()
         if let index = next.profiles.firstIndex(where: { $0.id == p.id }) { next.profiles[index] = p }
         else { next.profiles.append(p) }
@@ -110,14 +116,16 @@ import Core
                 p.fingerprint.seed = FingerprintConfig.randomSeed()
             }
             p.proxy.remember = false
+            p.proxy.ovpnPath = ""
+            p.fingerprint.customBrowserPath = ""
+            p.geo = GeoSnapshot()
             p.lastIP = ""
             p.checkedAt = nil
             p.revision = UUID()
-            try p.validate()
+            try p.validate(allowMissingVPNFile: true)
             if !p.pinnedIP.isEmpty {
                 if takenIPs.contains(p.pinnedIP) {
                     p.pinnedIP = ""
-                    p.geo = GeoSnapshot()
                 } else {
                     takenIPs.insert(p.pinnedIP)
                 }
@@ -136,29 +144,43 @@ import Core
         }
     }
     @discardableResult
-    func record(id: UUID, measured: String, pin: Bool, geo: GeoSnapshot? = nil) throws -> GeoSnapshot {
+    func record(for profile: Profile, measured: String, expected: String, pin: Bool, geo: GeoSnapshot, reserved: [UUID: String]) throws -> GeoSnapshot {
         var next = image
-        guard let i = next.profiles.firstIndex(where: { $0.id == id }) else { throw Problem("Profile không tồn tại.") }
+        guard let i = next.profiles.firstIndex(where: { $0.id == profile.id }) else { throw Problem("Profile không tồn tại.") }
+        // A running browser can still use its old route after the user edits the saved profile.
+        let saved = next.profiles[i]
+        let sameRoute = saved.proxy.hasSameEndpoint(as: profile.proxy) && saved.pinnedIP == profile.pinnedIP
+        guard !pin || sameRoute else { throw Problem("Cấu hình đã thay đổi. Đóng và mở lại phiên.") }
+        next.profiles[i].lastIP = measured
+        next.profiles[i].checkedAt = Date()
+        do {
+            try checkUnique(measured, for: profile.id, reserved: reserved)
+            guard expected.isEmpty || expected == measured else {
+                throw Problem("Sai IP. Dự kiến \(expected), đo được \(measured).")
+            }
+        } catch {
+            if sameRoute { try commit(next) }
+            throw error
+        }
         if pin {
             next.profiles[i].pinnedIP = measured
             next.profiles[i].revision = UUID()
         }
-        if let geo {
-            var merged = next.profiles[i].geo
-            if !geo.timezone.isEmpty { merged.timezone = geo.timezone }
-            if !geo.countryCode.isEmpty { merged.countryCode = geo.countryCode }
-            if let lat = geo.latitude, let lon = geo.longitude {
-                merged.latitude = lat
-                merged.longitude = lon
-            }
-            if merged != next.profiles[i].geo {
-                next.profiles[i].geo = merged
-                next.profiles[i].revision = UUID()
-            }
+        let previous = sameRoute ? saved.geo : profile.geo
+        var merged = previous.sourceIP == measured ? previous : GeoSnapshot()
+        merged.sourceIP = measured
+        if !geo.timezone.isEmpty { merged.timezone = geo.timezone }
+        if !geo.countryCode.isEmpty { merged.countryCode = geo.countryCode }
+        if let lat = geo.latitude, let lon = geo.longitude {
+            merged.latitude = lat
+            merged.longitude = lon
         }
-        next.profiles[i].lastIP = measured
-        next.profiles[i].checkedAt = Date()
+        guard sameRoute else { return merged }
+        if merged != saved.geo {
+            next.profiles[i].geo = merged
+            next.profiles[i].revision = UUID()
+        }
         try commit(next)
-        return next.profiles[i].geo
+        return merged
     }
 }

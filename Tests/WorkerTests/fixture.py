@@ -1,6 +1,7 @@
 """Disposable local HTTPS and HTTP forward proxies with HTTPS origins."""
 import base64
 import http.server
+import html
 import json
 import hashlib
 import subprocess
@@ -15,7 +16,7 @@ from pathlib import Path
 
 root = Path(sys.argv[1])
 subprocess.run(['openssl','req','-new','-newkey','rsa:2048','-nodes','-x509','-days','1',
-                '-subj','/CN=Cen Proxy fixture','-keyout',str(root/'key.pem'),'-out',str(root/'cert.pem')],
+                '-subj','/CN=Cen Browser Hub fixture','-keyout',str(root/'key.pem'),'-out',str(root/'cert.pem')],
                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 cert = (root/'cert.pem').read_text()
 (root/'cert.der').write_bytes(ssl.PEM_cert_to_DER_cert(cert))
@@ -50,7 +51,12 @@ class Origin(http.server.BaseHTTPRequestHandler):
         else:
             with (root / 'requests').open('a') as f:
                 print(self.server.label, self.command, self.path, file=f)
-            self.respond(b'<html><body>Test profile</body></html>', 'text/html')
+            language = html.escape(self.headers.get('Accept-Language', ''), quote=True)
+            page = (f'<script data-accept="{language}">'
+                    'window.firstRead = [navigator.language, navigator.languages[0], '
+                    'document.currentScript.dataset.accept.split(",")[0], '
+                    'Intl.DateTimeFormat().resolvedOptions().timeZone]</script>')
+            self.respond(page.encode(), 'text/html')
 
     def do_POST(self):
         received = 0

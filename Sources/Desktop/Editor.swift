@@ -39,31 +39,42 @@ struct Editor: View {
                     if isNew { Button("Tiếp tục đến proxy") { tab = 1 } }
                 } else if tab == 1 {
                     Section {
-                        HStack {
-                            TextField("Dán nhanh", text: $quickProxy, prompt: Text("host:port:user:pass hoặc http://user:pass@host:port"))
-                                .onSubmit { applyQuickProxy() }
-                            Button("Điền") { applyQuickProxy() }
-                                .disabled(quickProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                    } header: {
-                        Text("Điền nhanh chuỗi proxy")
-                    }
-                    Section {
-                        Picker("Giao thức", selection: $p.proxy.scheme) {
+                        Picker("Kết nối", selection: $p.proxy.scheme) {
                             Text("HTTP").tag(ProxyScheme.http)
                             Text("HTTPS").tag(ProxyScheme.https)
+                            Text("OpenVPN").tag(ProxyScheme.openVPN)
                         }.pickerStyle(.segmented)
-                        TextField("Máy chủ", text: $p.proxy.host, prompt: Text("proxy.example.com"))
-                        TextField("Cổng", value: $p.proxy.port, format: .number.grouping(.never))
-                        TextField("Tên đăng nhập", text: $p.proxy.username, prompt: Text("Để trống nếu xác thực theo IP"))
+                        if p.proxy.scheme == .openVPN {
+                            HStack {
+                                Text(p.proxy.ovpnPath.isEmpty ? "Chưa chọn tệp" : URL(fileURLWithPath: p.proxy.ovpnPath).lastPathComponent)
+                                    .lineLimit(1).help(p.proxy.ovpnPath)
+                                Spacer()
+                                Button("Chọn tệp .ovpn…") { pickVPNFile() }
+                            }
+                        } else {
+                            HStack {
+                                TextField("Dán nhanh", text: $quickProxy, prompt: Text("host:port:user:pass hoặc http://user:pass@host:port"))
+                                    .onSubmit { applyQuickProxy() }
+                                Button("Điền") { applyQuickProxy() }
+                                    .disabled(quickProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                            TextField("Máy chủ", text: $p.proxy.host, prompt: Text("proxy.example.com"))
+                            TextField("Cổng", value: $p.proxy.port, format: .number.grouping(.never))
+                        }
+                        TextField("Tên đăng nhập", text: $p.proxy.username,
+                                  prompt: Text(p.proxy.scheme == .openVPN ? "Để trống nếu dùng chứng chỉ" : "Để trống nếu xác thực theo IP"))
                         if !p.proxy.username.isEmpty {
-                            SecureField("Mật khẩu", text: $password, prompt: Text(isNew ? "Mật khẩu proxy" : "Để trống để giữ mật khẩu hiện tại"))
+                            SecureField("Mật khẩu", text: $password,
+                                        prompt: Text(p.proxy.hasSameEndpoint(as: initial.proxy) && !isNew
+                                                     ? "Để trống để giữ mật khẩu hiện tại" : "Nhập mật khẩu"))
                             Toggle("Ghi nhớ trong macOS Keychain", isOn: $p.proxy.remember)
                         }
                     } header: {
-                        Text("Kết nối tới proxy")
+                        Text("Kết nối của profile")
                     } footer: {
-                        if p.proxy.scheme == .http {
+                        if p.proxy.scheme == .openVPN {
+                            Text("VPN chỉ dùng cho profile này. Giữ tệp .ovpn và các tệp chứng chỉ đi kèm ở vị trí đã chọn.")
+                        } else if p.proxy.scheme == .http {
                             Text("Phổ biến nhất (http://). Các trang HTTPS vẫn được mã hóa TLS đầu-cuối; xác thực Basic gửi qua kết nối HTTP tới proxy.")
                         } else {
                             Text("Chỉ chọn HTTPS khi nhà cung cấp cấp proxy bọc TLS (https://).")
@@ -184,16 +195,25 @@ struct Editor: View {
             }.disabled(saving)
         }
         .padding(22).frame(width: 630, height: 575)
-        .onChange(of: p.proxy.scheme) { _, _ in syncPinAfterProxyEdit() }
+        .onChange(of: p.proxy.scheme) { old, new in
+            if old == .openVPN || new == .openVPN {
+                p.proxy.username = ""
+                p.proxy.remember = false
+                password = ""
+                quickProxy = ""
+                if new != .openVPN && p.proxy.port == 0 { p.proxy.port = 8080 }
+            }
+            syncPinAfterProxyEdit()
+        }
+        .onChange(of: p.proxy.ovpnPath) { _, _ in syncPinAfterProxyEdit() }
         .onChange(of: p.proxy.host) { _, _ in syncPinAfterProxyEdit() }
         .onChange(of: p.proxy.port) { _, _ in syncPinAfterProxyEdit() }
         .onChange(of: p.proxy.username) { _, _ in syncPinAfterProxyEdit() }
     }
     private func syncPinAfterProxyEdit() {
-        let sameEndpoint = p.proxy.scheme == initial.proxy.scheme &&
-            p.proxy.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == initial.proxy.host &&
-            p.proxy.port == initial.proxy.port &&
-            p.proxy.username == initial.proxy.username
+        var proxy = p.proxy
+        proxy.host = proxy.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let sameEndpoint = proxy.hasSameEndpoint(as: initial.proxy)
         if sameEndpoint {
             if p.pinnedIP.isEmpty { p.pinnedIP = initial.pinnedIP }
         } else if p.pinnedIP == initial.pinnedIP {
@@ -214,9 +234,18 @@ struct Editor: View {
             self.error = error.localizedDescription
         }
     }
+    private func pickVPNFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "ovpn") ?? .data]
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            if p.proxy.ovpnPath != url.path { password = "" }
+            p.proxy.ovpnPath = url.path
+        }
+    }
     private func pickBrowserApp() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.application, .unixExecutable]
+        panel.allowedContentTypes = [.application]
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -243,7 +272,7 @@ struct Editor: View {
         Task {
             defer { saving = false }
             do {
-                if !quickProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && p.proxy.host.isEmpty {
+                if p.proxy.scheme != .openVPN && !quickProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && p.proxy.host.isEmpty {
                     let remember = p.proxy.remember
                     let parsed = try ProxyConfig.parse(quickProxy)
                     p.proxy = parsed.config
