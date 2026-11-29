@@ -27,6 +27,10 @@ final class OpenVPNGateway: @unchecked Sendable {
     }
 
     @MainActor func start() async throws {
+        guard !stopped else { throw Problem("Phiên OpenVPN đã đóng.") }
+        if readyPort != nil { return }
+        discardProcess()
+        failure = nil
         guard password?.utf8.contains(0) != true else { throw Problem("Mật khẩu OpenVPN chứa ký tự không hợp lệ.") }
         let file = URL(fileURLWithPath: config.ovpnPath)
         guard !config.ovpnPath.isEmpty, file.pathExtension.lowercased() == "ovpn",
@@ -64,7 +68,6 @@ final class OpenVPNGateway: @unchecked Sendable {
         child.standardInput = input
         child.standardOutput = FileHandle.nullDevice
         child.standardError = log
-        guard !stopped else { throw Problem("Phiên OpenVPN đã đóng.") }
         try child.run()
         process = child
         control = input.fileHandleForWriting
@@ -78,22 +81,28 @@ final class OpenVPNGateway: @unchecked Sendable {
                 while let end = pending.firstIndex(of: 10) {
                     let line = String(decoding: pending[..<end], as: UTF8.self)
                     pending.removeSubrange(...end)
-                    DispatchQueue.main.async { [weak self] in self?.consume(line) }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.process === child else { return }
+                        self.consume(line)
+                    }
                 }
                 if pending.count > 65536 { pending.removeAll() }
             }
-            DispatchQueue.main.async { [weak self] in self?.ended() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.process === child else { return }
+                self.ended()
+            }
         }
         do {
             let deadline = ContinuousClock.now + .seconds(35)
-            while readyPort == nil {
+            while process === child && readyPort == nil {
                 if let failure { throw Problem(failure) }
-                guard !stopped else { throw Problem("Phiên OpenVPN đã đóng.") }
                 guard ContinuousClock.now < deadline else { throw Problem("OpenVPN chưa kết nối được. Kiểm tra máy chủ và thông tin đăng nhập.") }
                 try await Task.sleep(nanoseconds: 80_000_000)
             }
+            guard process === child else { throw Problem("Phiên OpenVPN đã đóng.") }
         } catch {
-            stop()
+            if process === child { discardProcess() }
             throw error
         }
     }
@@ -123,13 +132,19 @@ final class OpenVPNGateway: @unchecked Sendable {
     private func ended() {
         guard !stopped else { return }
         connected = false
-        let reason = failure ?? "OpenVPN đã dừng. Kiểm tra tệp .ovpn, chứng chỉ và thông tin đăng nhập rồi đóng và mở lại phiên."
+        let reason = failure ?? "OpenVPN đã dừng. Kiểm tra tệp .ovpn, chứng chỉ và thông tin đăng nhập rồi chọn Thử lại."
         failure = reason
         onDisconnect?(reason)
     }
 
     func stop() {
         stopped = true
+        discardProcess()
+    }
+
+    private func discardProcess() {
+        process = nil
+        port = nil
         connected = false
         try? control?.close()
         control = nil

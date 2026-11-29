@@ -56,6 +56,36 @@ final class StorageTests {
         try expectThrows(try store.password(a))
     }
 
+    @MainActor func testRetryDeleteAfterCleanupFailure() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try Storage(root: root)
+        var p = Profile()
+        p.name = "Retry deletion"
+        p.proxy.host = "proxy.example"
+        p.proxy.username = "tester"
+        try store.save(p, newPassword: "temporary password", reserved: [:])
+        let directory = try ChromeLaunch.prepare(p, root: root, downloadsRoot: root)
+        var attempts = 0
+        let coordinator = Coordinator(storage: store, cleanData: { id in
+            attempts += 1
+            if attempts == 1 { throw CocoaError(.fileWriteNoPermission) }
+            try ChromeLaunch.removeData(for: id, root: root, downloadsRoot: root)
+        })
+        let request = Request(.delete, id: p.id, removeData: true)
+        let failed = await coordinator.handle(request)
+        try expectPresent(failed.error)
+        try expectEqual(failed.rows.first?.id, p.id)
+        try expectEqual(try Storage(root: root).profiles.first?.id, p.id)
+        try expectEqual(try store.password(p), "temporary password")
+        try expect(FileManager.default.fileExists(atPath: directory.path))
+        let retried = await coordinator.handle(request)
+        try expectNil(retried.error)
+        try expect(try Storage(root: root).profiles.isEmpty)
+        try expectFalse(FileManager.default.fileExists(atPath: directory.path))
+        try expectThrows(try store.password(p))
+    }
+
     @MainActor func testGeoCacheAndPinOwnership() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

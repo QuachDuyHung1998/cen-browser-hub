@@ -280,10 +280,18 @@ final class Relay {
     }
     func recordProbe() { probeTransfers += 1 }
     func remove(_ id: UUID) { clients[id] = nil }
-    func fault(_ reason: String) {
+    private func invalidateConnections() {
         holdNew()
         generation += 1
         for flow in Array(clients.values) { flow.finish() }
+    }
+    @MainActor func reconnectVPNIfNeeded() async throws {
+        guard let vpn, vpn.readyPort == nil else { return }
+        invalidateConnections()
+        try await vpn.start()
+    }
+    func fault(_ reason: String) {
+        invalidateConnections()
         onFault?(reason)
     }
     func stop() {
@@ -306,6 +314,7 @@ private final class Flow {
     private var isTunnel = false
     private var initial = Data()
     private var recordedProbe = false
+    private var reachedVPNGateway = false
     init(client: NWConnection, relay: Relay) { self.client = client; self.relay = relay }
 
     func start() {
@@ -327,7 +336,7 @@ private final class Flow {
             if let boundary = accumulated.range(of: Data("\r\n\r\n".utf8)), boundary.lowerBound < 65536 {
                 done(Data(accumulated[..<boundary.lowerBound]), Data(accumulated[boundary.upperBound...]))
             } else if accumulated.count > 65536 || eof || error != nil {
-                if conn === upstream && !isProbe { relay.fault("Mất kết nối đến proxy khi thiết lập đường truyền.") }
+                if conn === upstream && !isProbe { upstreamFailed("Mất kết nối đến proxy khi thiết lập đường truyền.") }
                 else { finish() }
             } else { readHeader(conn, buffer: accumulated, done: done) }
         }
@@ -347,14 +356,14 @@ private final class Flow {
         initial = extra
         isTunnel = request.tunnel
         guard let endpoint = relay.upstreamEndpoint else {
-            relay.fault("OpenVPN chưa kết nối. Đóng và mở lại phiên nếu VPN đã dừng.")
+            relay.fault("OpenVPN chưa kết nối. Chọn Thử lại để kết nối và kiểm tra IP.")
             return
         }
         let conn = NWConnection(to: endpoint, using: relay.transport())
         upstream = conn
         let deadline = DispatchWorkItem { [weak self] in
             guard let self, !ended else { return }
-            relay.fault("Proxy không trả lời đúng hạn.")
+            upstreamFailed("Proxy không trả lời đúng hạn.")
         }
         timeout = deadline
         DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: deadline)
@@ -363,13 +372,14 @@ private final class Flow {
             switch state {
             case .ready:
                 if relay.vpn != nil {
+                    reachedVPNGateway = true
                     Task { @MainActor in await self.openViaVPN(request, on: conn) }
                 } else { sendRequest(request, to: conn) }
             case .waiting(let error), .failed(let error):
                 if case .tls = error {
                     relay.fault("Bắt tay TLS với proxy thất bại. Nếu địa chỉ proxy bắt đầu bằng http://, chọn HTTP trong Sửa profile → Proxy. \(error.localizedDescription)")
                 } else {
-                    relay.fault("Không kết nối được với proxy. \(error.localizedDescription)")
+                    upstreamFailed("Không kết nối được với proxy. \(error.localizedDescription)")
                 }
             default: break
             }
@@ -393,11 +403,11 @@ private final class Flow {
         timeout?.cancel()
         conn.send(content: request.header, completion: .contentProcessed { [weak self] error in
             guard let self, !ended else { return }
-            guard error == nil else { relay.fault("Không gửi được yêu cầu đến proxy."); return }
+            guard error == nil else { upstreamFailed("Không gửi được yêu cầu đến proxy."); return }
             let deadline = DispatchWorkItem { [weak self] in
                 guard let self, !ended else { return }
                 if isProbe { finish() }
-                else { relay.fault("Proxy không phản hồi yêu cầu đúng hạn.") }
+                else { upstreamFailed("Proxy không phản hồi yêu cầu đúng hạn.") }
             }
             timeout = deadline
             DispatchQueue.main.asyncAfter(deadline: .now() + (isTunnel ? 15 : 30), execute: deadline)
@@ -409,7 +419,7 @@ private final class Flow {
         timeout?.cancel()
         guard let upstream else { return }
         let status = String(decoding: head.prefix(64), as: UTF8.self).split(separator: " ").dropFirst().first.flatMap { Int($0.prefix(3)) } ?? 0
-        if status == 407 { relay.fault("Proxy từ chối xác thực (407). Kiểm tra tài khoản, mật khẩu hoặc danh sách IP được phép."); return }
+        if status == 407 && relay.vpn == nil { relay.fault("Proxy từ chối xác thực (407). Kiểm tra tài khoản, mật khẩu hoặc danh sách IP được phép."); return }
         if isTunnel && !(200..<300).contains(status) { reject("502 Upstream CONNECT Failed"); return }
         guard relay.open || isProbe else { finish(); return }
         let response = isTunnel ? Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8) : Relay.closingResponseHeader(head)
@@ -425,7 +435,7 @@ private final class Flow {
         if initial.isEmpty { pump(from: client, to: upstream, fromProxy: false); return }
         upstream.send(content: initial, completion: .contentProcessed { [weak self] error in
             guard let self, !ended else { return }
-            if error != nil { relay.fault("Mất kết nối khi gửi đến proxy."); return }
+            if error != nil { upstreamFailed("Mất kết nối khi gửi đến proxy."); return }
             pump(from: client, to: upstream, fromProxy: false)
         })
         initial.removeAll()
@@ -434,7 +444,7 @@ private final class Flow {
         source.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, eof, error in
             guard let self, !ended else { return }
             if error != nil {
-                if fromProxy { relay.fault("Kết nối đến proxy bị gián đoạn. Hãy kiểm tra lại IP.") }
+                if fromProxy { upstreamFailed("Kết nối đến proxy bị gián đoạn. Hãy kiểm tra lại IP.") }
                 else { finish() }
                 return
             }
@@ -450,10 +460,15 @@ private final class Flow {
             destination.send(content: data, completion: .contentProcessed { [weak self] error in
                 guard let self, !ended else { return }
                 if error != nil {
-                    if !fromProxy { relay.fault("Proxy đã ngắt khi đang gửi dữ liệu.") } else { finish() }
+                    if !fromProxy { upstreamFailed("Proxy đã ngắt khi đang gửi dữ liệu.") } else { finish() }
                 } else { next() }
             })
         }
+    }
+    private func upstreamFailed(_ message: String) {
+        // After connecting to the local SOCKS listener, each stream has a different destination.
+        if reachedVPNGateway, relay.vpn?.readyPort != nil { finish() }
+        else { relay.fault(message) }
     }
     func finish() {
         guard !ended else { return }

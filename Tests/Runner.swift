@@ -38,7 +38,7 @@ func required<T>(_ value: T?, file: StaticString = #fileID, line: Int = #line) t
             }
             if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--openvpn-fixture" {
                 try await OpenVPNTests.live(profilePath: CommandLine.arguments[2], spki: CommandLine.arguments[3])
-                print("PASS OpenVPN handshake, tunnel DNS, Chrome HTTPS and HTTP, pinned IP, disconnect isolation and session close")
+                print("PASS OpenVPN upload during a stalled connection, helper restart, IP recheck, disconnect isolation and session close")
                 return
             }
             try OpenVPNTests.configuration()
@@ -51,6 +51,7 @@ func required<T>(_ value: T?, file: StaticString = #fileID, line: Int = #line) t
             try ProfileTests().testGeoEnvironmentAndAntidetectValidation()
             try await StorageTests().testPersistAndReserve()
             try await StorageTests().testDeleteAndImportProfiles()
+            try await StorageTests().testRetryDeleteAfterCleanupFailure()
             try StorageTests().testGeoCacheAndPinOwnership()
             try StorageTests().testBrowserRecognition()
             try StorageTests().testOnlyUpstreamReceivesConfiguredBasic()

@@ -3,8 +3,10 @@ import base64
 import hashlib
 import http.server
 import json
+import os
 from pathlib import Path
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -55,6 +57,25 @@ verb 3
     return base64.b64encode(hashlib.sha256(der).digest()).decode()
 
 
+def stop_test_gateway(client_pid):
+    # Limit the signal to the helper launched by this test runner.
+    listing = run("ps", "-axo", "pid=,ppid=,comm=", capture_output=True, text=True).stdout
+    children = {}
+    for row in listing.splitlines():
+        pid, parent, command = row.split(maxsplit=2)
+        children.setdefault(int(parent), []).append((int(pid), Path(command).name))
+    parents = [client_pid]
+    gateways = []
+    while parents:
+        for pid, name in children.get(parents.pop(), []):
+            if name == "ovpnlane":
+                gateways.append(pid)
+            else:
+                parents.append(pid)
+    assert len(gateways) == 1, f"Expected one test gateway, found {gateways}"
+    os.kill(gateways[0], signal.SIGTERM)
+
+
 def check(root, container, spki):
     address = run("docker", "port", container, "1194/tcp", capture_output=True, text=True).stdout.strip()
     host, port = address.rsplit(":", 1)
@@ -66,8 +87,15 @@ def check(root, container, spki):
     profile.write_text(config)
     with subprocess.Popen([".build/debug/CenBrowserHubChecks", "--openvpn-fixture", str(profile), spki]) as client:
         try:
-            deadline = time.monotonic() + 90
+            deadline = time.monotonic() + 150
+            helper_stopped = False
             while not (root / "disconnect").exists() and client.poll() is None:
+                if (root / "stop-helper").exists() and not helper_stopped:
+                    counters = run("docker", "exec", container, "iptables", "-nvxL", "INPUT",
+                                   capture_output=True, text=True).stdout.splitlines()
+                    assert any("dpt:19443" in line and int(line.split()[0]) > 0 for line in counters), "Slow connection never reached VPN server"
+                    stop_test_gateway(client.pid)
+                    helper_stopped = True
                 if time.monotonic() > deadline:
                     raise RuntimeError("Timed out before disconnect test")
                 time.sleep(.1)
@@ -81,12 +109,32 @@ def check(root, container, spki):
 
 
 class Origin(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path != "/slow-upload":
+            self.send_error(404)
+            return
+        remaining = int(self.headers["Content-Length"])
+        received = 0
+        while remaining:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                return
+            received += len(chunk)
+            remaining -= len(chunk)
+            time.sleep(.34)
+        body = str(received).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         if self.headers.get("Host", "").split(":")[0] == "web.cen.invalid":
             body = ("vpn-peer " + self.client_address[0] + " " + self.path).encode()
             kind = "text/plain"
         else:
-            body = json.dumps({"ip": "192.0.2.18", "country": "JP", "timezone": "Asia/Tokyo"}).encode()
+            ip = "192.0.2.19" if Path("/fixture/changed-ip").exists() else "192.0.2.18"
+            body = json.dumps({"ip": ip, "country": "JP", "timezone": "Asia/Tokyo"}).encode()
             kind = "application/json"
         self.send_response(200)
         self.send_header("Content-Type", kind)
@@ -111,7 +159,8 @@ def main():
         spki = prepare(root)
         shutil.copy(__file__, root / "fixture.py")
         container = "cenbrowserhub-vpn-test-" + uuid.uuid4().hex
-        start = ("set -e; apk add --no-cache openvpn dnsmasq python3; "
+        start = ("set -e; apk add --no-cache openvpn dnsmasq python3 iptables; "
+                 "iptables -I INPUT -i tun+ -p tcp --dport 19443 -j DROP; "
                  "dnsmasq --no-resolv --address=/#/10.66.0.1; python3 /fixture/fixture.py --serve & "
                  "openvpn --cd /fixture --config server.conf; wait")
         run("docker", "run", "-d", "--rm", "--name", container, "--cap-add", "NET_ADMIN",

@@ -517,8 +517,10 @@ enum ChromeLaunch {
     static func removeData(for id: UUID, root: URL = Paths.root, downloadsRoot: URL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]) throws {
         let fm = FileManager.default
         let dir = root.appendingPathComponent("Profiles/\(id.uuidString)")
-        if fm.fileExists(atPath: dir.path) {
+        do {
             try fm.removeItem(at: dir)
+        } catch let error as CocoaError where [.fileNoSuchFile, .fileReadNoSuchFile].contains(error.code) {
+            // A previous attempt may already have removed the directory.
         }
         let defaultDownloads = Paths.productDirectory(in: downloadsRoot).appendingPathComponent(id.uuidString)
         if let items = try? fm.contentsOfDirectory(atPath: defaultDownloads.path), items.isEmpty {

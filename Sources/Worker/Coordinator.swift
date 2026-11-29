@@ -118,11 +118,12 @@ import Core
                 throw Problem("Phiên trình duyệt chưa đóng hoàn tất. Vui lòng thử lại sau giây lát.")
             }
         }
-        try storage.delete(id: id)
-        endedMessages[id] = nil
+        guard storage.profiles.contains(where: { $0.id == id }) else { throw Problem("Profile không tồn tại.") }
         if removeData {
             try cleanData(id)
         }
+        try storage.delete(id: id)
+        endedMessages[id] = nil
     }
     private func measureBeforeLaunch(_ s: Session, port: UInt16) async throws {
         // Chromium sends the first navigation request before a new target receives CDP settings.
@@ -216,6 +217,9 @@ import Core
         s.phase = .checking
         s.message = ""
         do {
+            if action == .retry && !fresh {
+                try await s.relay.reconnectVPNIfNeeded()
+            }
             let epoch = s.relay.generation
             if fresh { try await launch(s) }
             guard let chrome = s.browser else { throw Problem("Trình duyệt chưa sẵn sàng.") }

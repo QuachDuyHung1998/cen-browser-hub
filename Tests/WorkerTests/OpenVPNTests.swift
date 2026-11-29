@@ -69,6 +69,35 @@ enum OpenVPNTests {
                 return (result["result"] as? [String: Any])?["value"] as? String
             }
             try expect(try await peer()?.hasPrefix("vpn-peer 10.66.0.") == true)
+            let upload = """
+            window.testUpload = fetch('/slow-upload', {method:'POST', body:new Uint8Array(4194304)}).then(r => r.text());
+            fetch('https://web.cen.invalid:19443/stall', {mode:'no-cors'}).catch(() => {});
+            true
+            """
+            _ = try await chrome.call("Runtime.evaluate", ["expression": upload], session: session)
+            let uploadResult = try await chrome.call("Runtime.evaluate", [
+                "expression": "window.testUpload", "awaitPromise": true, "returnByValue": true
+            ], session: session, timeout: 60)
+            try expectEqual((uploadResult["result"] as? [String: Any])?["value"] as? String, "4194304")
+            try expectEqual(c.rows().first?.phase, .ready)
+
+            let fixture = URL(fileURLWithPath: profilePath).deletingLastPathComponent()
+            let changedIP = fixture.appendingPathComponent("changed-ip")
+            try Data().write(to: changedIP)
+            try Data().write(to: fixture.appendingPathComponent("stop-helper"))
+            for _ in 0..<150 where c.rows().first?.phase != .blocked {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            try expectEqual(c.rows().first?.phase, .blocked)
+            let mismatch = await c.handle(Request(.retry, id: p.id))
+            try expect(mismatch.error?.contains("Sai IP") == true, mismatch.error ?? "Expected IP mismatch on retry")
+            try expectEqual(mismatch.rows.first?.phase, .blocked)
+            try expectEqual(mismatch.rows.first?.profile.pinnedIP, "192.0.2.18")
+            try FileManager.default.removeItem(at: changedIP)
+            let recovered = await c.handle(Request(.retry, id: p.id))
+            try expectNil(recovered.error)
+            try expectEqual(recovered.rows.first?.phase, .ready)
+            try expect(running === chrome)
             try await chrome.navigate(target, to: "http://web.cen.invalid/http%20path?test=1")
             for _ in 0..<40 {
                 if try await peer()?.contains("/http%20path?test=1") == true { break }
