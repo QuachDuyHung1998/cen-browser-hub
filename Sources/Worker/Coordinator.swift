@@ -312,28 +312,35 @@ import Core
     }
     private func present(_ s: Session, _ chrome: ChromePipe) async throws {
         let pages = try await chrome.targets()
-        func openFirst(_ url: String) async throws -> String {
-            if let initial = s.initialTarget, pages.contains(where: { $0["targetId"] as? String == initial && $0["url"] as? String == "about:blank" }) {
-                s.initialTarget = nil
-                _ = try await chrome.session(for: initial)
-                if url != "about:blank" { try await chrome.navigate(initial, to: url) }
-                return initial
-            }
-            let created = try await chrome.newTab("about:blank", background: false)
-            _ = try await chrome.session(for: created)
-            if url != "about:blank" { try await chrome.navigate(created, to: url) }
-            return created
-        }
         if !s.launchedPages {
             let urls = s.profile.urls
-            let first = try await openFirst(urls.first ?? "about:blank")
-            for url in urls.dropFirst() {
-                let bg = try await chrome.newTab("about:blank", background: true)
-                _ = try await chrome.session(for: bg)
-                try await chrome.navigate(bg, to: url)
+            var first: String?
+            var warnings = [String]()
+            for url in urls.isEmpty ? ["about:blank"] : urls {
+                let target: String
+                if first == nil, let initial = s.initialTarget,
+                   pages.contains(where: { $0["targetId"] as? String == initial && $0["url"] as? String == "about:blank" }) {
+                    target = initial
+                } else {
+                    target = try await chrome.newTab("about:blank", background: first != nil)
+                }
+                s.initialTarget = nil
+                if first == nil { first = target }
+                if url == "about:blank" { _ = try await chrome.session(for: target) }
+                else {
+                    do { try await chrome.navigate(target, to: url) }
+                    catch let error as ChromePipe.NavigationError {
+                        let host = URLComponents(string: url)?.host ?? url
+                        warnings.append("Không tải được trang mở đầu \(host) (\(error.detail)).")
+                    }
+                }
+                guard sessions[s.profile.id] === s, s.relay.open, s.phase != .closing else {
+                    throw Problem(s.message.isEmpty ? "Phiên hoặc đường truyền đã đóng." : s.message)
+                }
             }
             s.launchedPages = true
-            try await chrome.focus(first)
+            if !warnings.isEmpty { s.message = warnings.joined(separator: "\n") }
+            if let first { try await chrome.focus(first) }
         } else if !pages.isEmpty {
             chrome.activate()
         } else {

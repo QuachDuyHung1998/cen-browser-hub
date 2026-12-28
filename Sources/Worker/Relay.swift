@@ -175,8 +175,7 @@ final class Relay {
     private(set) var probeTransfers = 0
     private(set) var generation = 0
     private(set) var open = false
-    private var verifyNextConnection = false
-    private var lastVerifiedAt = Date.distantPast
+    private var verifiedUntil = ContinuousClock.now
     private var waiting: [(Bool) -> Void] = []
     var onRecheck: (() -> Void)?
     var onFault: ((String) -> Void)?
@@ -250,8 +249,7 @@ final class Relay {
     }
     func allow() {
         open = true
-        verifyNextConnection = false
-        lastVerifiedAt = Date()
+        verifiedUntil = .now + .seconds(recheckCooldown)
         releaseWaiting(true)
     }
     func holdNew() {
@@ -263,14 +261,8 @@ final class Relay {
         waiting.removeAll()
         for resume in work { resume(accepted) }
     }
-    func endedByPeer() {
-        guard open else { return }
-        if Date().timeIntervalSince(lastVerifiedAt) >= recheckCooldown {
-            verifyNextConnection = true
-        }
-    }
     func admit(probe: Bool, completion: @escaping (Bool) -> Void) {
-        if probe || (open && !verifyNextConnection) { completion(true); return }
+        if probe || (open && ContinuousClock.now < verifiedUntil) { completion(true); return }
         guard open, waiting.count < 128 else { completion(false); return }
         waiting.append(completion)
         if waiting.count == 1 { onRecheck?() }
@@ -310,12 +302,29 @@ private final class Flow {
     var upstream: NWConnection?
     var isProbe = false
     var ended = false
-    private var timeout: DispatchWorkItem?
+    private var timeout: DispatchSourceTimer?
+    private static let httpIdleSeconds = 30
     private var isTunnel = false
     private var initial = Data()
     private var recordedProbe = false
     private var reachedVPNGateway = false
     init(client: NWConnection, relay: Relay) { self.client = client; self.relay = relay }
+
+    private func startTimeout(seconds: Int, action: @escaping (Flow) -> Void) {
+        timeout?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.setEventHandler { [weak self] in
+            guard let self, !ended else { return }
+            action(self)
+        }
+        timer.schedule(deadline: .now() + .seconds(seconds))
+        timeout = timer
+        timer.activate()
+    }
+
+    private func noteHTTPProgress() {
+        if !isTunnel { timeout?.schedule(deadline: .now() + .seconds(Self.httpIdleSeconds)) }
+    }
 
     func start() {
         client.stateUpdateHandler = { [weak self] state in
@@ -333,6 +342,7 @@ private final class Flow {
             guard let self, !ended else { return }
             var accumulated = buffer
             accumulated.append(data ?? Data())
+            if conn === upstream, let data, !data.isEmpty { noteHTTPProgress() }
             if let boundary = accumulated.range(of: Data("\r\n\r\n".utf8)), boundary.lowerBound < 65536 {
                 done(Data(accumulated[..<boundary.lowerBound]), Data(accumulated[boundary.upperBound...]))
             } else if accumulated.count > 65536 || eof || error != nil {
@@ -342,7 +352,13 @@ private final class Flow {
         }
     }
     private func reject(_ status: String) {
-        client.send(content: Data("HTTP/1.1 \(status)\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8), completion: .contentProcessed { [weak self] _ in self?.finish() })
+        guard !ended else { return }
+        ended = true
+        timeout?.cancel()
+        upstream?.cancel()
+        client.send(content: Data("HTTP/1.1 \(status)\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8),
+                    completion: .contentProcessed { [client] _ in client.cancel() })
+        relay.remove(id)
     }
     private func connect(_ head: Data, _ extra: Data) {
         guard let request = try? ProxyRequest(head, authorization: relay.auth, originForm: relay.vpn != nil) else { reject("400 Bad Request"); return }
@@ -361,12 +377,9 @@ private final class Flow {
         }
         let conn = NWConnection(to: endpoint, using: relay.transport())
         upstream = conn
-        let deadline = DispatchWorkItem { [weak self] in
-            guard let self, !ended else { return }
-            upstreamFailed("Proxy không trả lời đúng hạn.")
+        startTimeout(seconds: 15) { flow in
+            flow.upstreamFailed("Proxy không trả lời đúng hạn.")
         }
-        timeout = deadline
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: deadline)
         conn.stateUpdateHandler = { [weak self] state in
             guard let self, !ended else { return }
             switch state {
@@ -404,19 +417,18 @@ private final class Flow {
         conn.send(content: request.header, completion: .contentProcessed { [weak self] error in
             guard let self, !ended else { return }
             guard error == nil else { upstreamFailed("Không gửi được yêu cầu đến proxy."); return }
-            let deadline = DispatchWorkItem { [weak self] in
-                guard let self, !ended else { return }
-                if isProbe { finish() }
-                else { upstreamFailed("Proxy không phản hồi yêu cầu đúng hạn.") }
+            startTimeout(seconds: isTunnel ? 15 : Self.httpIdleSeconds) { flow in
+                if flow.isProbe { flow.finish() }
+                else if flow.isTunnel { flow.upstreamFailed("Proxy không phản hồi yêu cầu đúng hạn.") }
+                else { flow.reject("504 Gateway Timeout") }
             }
-            timeout = deadline
-            DispatchQueue.main.asyncAfter(deadline: .now() + (isTunnel ? 15 : 30), execute: deadline)
             if !isTunnel { forwardInitial() }
             readHeader(conn, buffer: Data()) { [weak self] head, rest in self?.response(head, rest) }
         })
     }
     private func response(_ head: Data, _ extra: Data) {
         timeout?.cancel()
+        timeout = nil
         guard let upstream else { return }
         let status = String(decoding: head.prefix(64), as: UTF8.self).split(separator: " ").dropFirst().first.flatMap { Int($0.prefix(3)) } ?? 0
         if status == 407 && relay.vpn == nil { relay.fault("Proxy từ chối xác thực (407). Kiểm tra tài khoản, mật khẩu hoặc danh sách IP được phép."); return }
@@ -436,6 +448,7 @@ private final class Flow {
         upstream.send(content: initial, completion: .contentProcessed { [weak self] error in
             guard let self, !ended else { return }
             if error != nil { upstreamFailed("Mất kết nối khi gửi đến proxy."); return }
+            noteHTTPProgress()
             pump(from: client, to: upstream, fromProxy: false)
         })
         initial.removeAll()
@@ -451,7 +464,6 @@ private final class Flow {
             func next() {
                 guard !self.ended else { return }
                 if eof {
-                    if fromProxy && self.isTunnel && !self.isProbe { self.relay.endedByPeer() }
                     self.finish()
                 } else { self.pump(from: source, to: destination, fromProxy: fromProxy) }
             }
@@ -461,7 +473,10 @@ private final class Flow {
                 guard let self, !ended else { return }
                 if error != nil {
                     if !fromProxy { upstreamFailed("Proxy đã ngắt khi đang gửi dữ liệu.") } else { finish() }
-                } else { next() }
+                } else {
+                    if !fromProxy { noteHTTPProgress() }
+                    next()
+                }
             })
         }
     }

@@ -44,13 +44,10 @@ import Core
         let old = profiles.first { $0.id == p.id }
         guard old == nil || old?.revision == p.revision else { throw Problem("Profile vừa được sửa. Mở lại biểu mẫu để dùng cấu hình mới.") }
         try checkUnique(p.pinnedIP, for: p.id, reserved: reserved)
-        let sameIdentity = old.map {
-            if p.proxy.scheme == .openVPN || $0.proxy.scheme == .openVPN { return p.proxy.hasSameEndpoint(as: $0.proxy) }
-            return $0.proxy.host == p.proxy.host && $0.proxy.port == p.proxy.port && $0.proxy.username == p.proxy.username
-        } ?? false
+        let sameEndpoint = old?.proxy.hasSameEndpoint(as: p.proxy) == true
         var next = image
         let oldKey = next.secrets[p.id]
-        let reuse = sameIdentity && newPassword == nil && p.proxy.remember && oldKey != nil && !p.proxy.username.isEmpty
+        let reuse = sameEndpoint && newPassword == nil && p.proxy.remember && oldKey != nil && !p.proxy.username.isEmpty
         var created: UUID?
         var memory: String?
         if !reuse {
@@ -58,7 +55,7 @@ import Core
             if !p.proxy.username.isEmpty {
                 let value: String?
                 if let newPassword { value = newPassword }
-                else if sameIdentity, let old { value = try password(old) }
+                else if sameEndpoint, let old { value = try password(old) }
                 else { value = nil }
                 guard let value else { throw Problem("Nhập mật khẩu cho kết nối này.") }
                 if p.proxy.remember {
@@ -72,7 +69,6 @@ import Core
                 } else { memory = value }
             } else { p.proxy.remember = false }
         }
-        let sameEndpoint = old?.proxy.hasSameEndpoint(as: p.proxy) == true
         p.geo = GeoSnapshot()
         if sameEndpoint, let previous = old?.geo, p.pinnedIP.isEmpty || previous.sourceIP == p.pinnedIP {
             p.geo = previous

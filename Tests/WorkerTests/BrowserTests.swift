@@ -53,11 +53,11 @@ final class BrowserTests {
             if let error = reply.error { throw Problem("\(action.rawValue): \(error)") }
             return try required(reply.rows.first { $0.id == id })
         }
-        func make(_ label: String, _ port: Int, _ scheme: ProxyScheme) async throws -> Profile {
+        func make(_ label: String, _ port: Int, _ scheme: ProxyScheme, pages: String? = nil) async throws -> Profile {
             var p = Profile(); p.name = label; p.proxy.host = "127.0.0.1"; p.proxy.port = port; p.proxy.username = "tester"
             p.proxy.scheme = scheme
             p.fingerprint.browser = antidetect ? .antidetect : .chrome
-            p.pages = "https://web.cen.invalid/\(label)"
+            p.pages = pages ?? "https://web.cen.invalid/\(label)"
             let saved = await c.handle(Request(.save, profile: p, password: "secret"))
             try expectNil(saved.error)
             return p
@@ -70,7 +70,8 @@ final class BrowserTests {
             let value = try await chrome.call("Runtime.evaluate", ["expression": expression, "returnByValue": true, "awaitPromise": true], session: session, timeout: 15)
             return (value["result"] as? [String: Any])?["value"]
         }
-        let a = try await make("A", ports[0], .https), b = try await make("B", ports[1], .http)
+        let a = try await make("A", ports[0], .https, pages: "https://unavailable.cen.invalid/\nhttps://web.cen.invalid/A")
+        let b = try await make("B", ports[1], .http)
         var cleanupIDs = [a.id, b.id]
         do {
             async let openA = perform(.open, a.id)
@@ -78,7 +79,10 @@ final class BrowserTests {
             let (seenA, seenB) = try await (openA, openB)
             try expectEqual(seenA.phase, .awaitingPin); try expectEqual(seenB.phase, .awaitingPin)
             try expectFalse(fm.fileExists(atPath: root.appendingPathComponent("requests").path))
-            _ = try await perform(.pin, a.id); _ = try await perform(.pin, b.id)
+            let partiallyOpened = try await perform(.pin, a.id)
+            try expectEqual(partiallyOpened.phase, .ready)
+            try expect(partiallyOpened.message.contains("unavailable.cen.invalid"), partiallyOpened.message)
+            _ = try await perform(.pin, b.id)
             try expectEqual(db.profiles.first { $0.id == a.id }?.pinnedIP, "192.0.2.1")
             try expectEqual(db.profiles.first { $0.id == b.id }?.pinnedIP, "192.0.2.2")
             try expectEqual(db.profiles.first { $0.id == a.id }?.geo.timezone, "America/New_York")

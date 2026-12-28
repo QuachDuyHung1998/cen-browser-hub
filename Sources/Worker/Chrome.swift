@@ -282,10 +282,19 @@ struct ResolvedBrowser: Sendable {
     func activate() {
         NSRunningApplication(processIdentifier: pid)?.activate(options: [])
     }
+    struct NavigationError: LocalizedError {
+        let detail: String
+        var errorDescription: String? { detail }
+    }
     func navigate(_ target: String, to url: String) async throws {
         let s = try await session(for: target)
-        let result = try await call("Page.navigate", ["url": url], session: s)
-        if result["errorText"] != nil { throw Problem("Trình duyệt không tải được trang đã chọn.") }
+        let result: Object
+        do { result = try await call("Page.navigate", ["url": url], session: s) }
+        catch {
+            if disconnected { throw error }
+            throw NavigationError(detail: error.localizedDescription)
+        }
+        if let reason = result["errorText"] as? String { throw NavigationError(detail: reason) }
     }
 
     func measureProbe(relay: Relay, preferredIP: String = "") async throws -> ProbeResult {

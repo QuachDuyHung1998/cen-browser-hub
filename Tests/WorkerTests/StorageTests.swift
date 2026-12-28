@@ -29,6 +29,17 @@ final class StorageTests {
         try expectThrows(try disk.password(a))
         let text = try String(contentsOf: root.appendingPathComponent("profiles.json"), encoding: .utf8)
         try expectFalse(text.contains(secret))
+        var changed = try required(store.profiles.first)
+        changed.proxy.scheme = .https
+        try expectThrows(try store.save(changed, newPassword: nil, reserved: [:]))
+        try store.save(changed, newPassword: "TLS credential", reserved: [:])
+        changed = try required(store.profiles.first)
+        changed.proxy.scheme = .http
+        try expectThrows(try store.save(changed, newPassword: nil, reserved: [:]))
+        try expectEqual(try Storage(root: root).profiles.first?.proxy.scheme, .https)
+        try expectEqual(try store.password(try required(store.profiles.first)), "TLS credential")
+        try store.save(changed, newPassword: "HTTP credential", reserved: [:])
+        try expectEqual(try store.password(changed), "HTTP credential")
     }
 
     @MainActor func testDeleteAndImportProfiles() async throws {
@@ -166,7 +177,6 @@ final class StorageTests {
         var rechecked = 0
         cooled.onRecheck = { rechecked += 1 }
         cooled.allow()
-        cooled.endedByPeer()
         var immediateAccepted = false
         cooled.admit(probe: false) { immediateAccepted = $0 }
         try expect(immediateAccepted)
@@ -175,13 +185,22 @@ final class StorageTests {
         let strict = Relay(config: cfg, password: nil, recheckCooldown: 0)
         strict.onRecheck = { rechecked += 1 }
         strict.allow()
-        strict.endedByPeer()
         var delayedAccepted: Bool?
         strict.admit(probe: false) { delayedAccepted = $0 }
+        var secondAccepted: Bool?
+        strict.admit(probe: false) { secondAccepted = $0 }
+        var probeAccepted = false
+        strict.admit(probe: true) { probeAccepted = $0 }
+        try expect(probeAccepted)
         try expectNil(delayedAccepted)
+        try expectNil(secondAccepted)
         try expectEqual(rechecked, 1)
         strict.allow()
         try expectEqual(delayedAccepted, true)
+        try expectEqual(secondAccepted, true)
+        strict.admit(probe: false) { delayedAccepted = $0 }
+        strict.fault("IP changed")
+        try expectEqual(delayedAccepted, false)
     }
 
     func testAntidetectArgumentsAndProbeParsing() throws {

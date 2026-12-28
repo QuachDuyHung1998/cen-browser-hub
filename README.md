@@ -12,6 +12,13 @@ Trên Mac Apple Silicon chạy macOS 14 trở lên, cài **Google Chrome** (ho�
 sh scripts/package.sh
 ~~~
 
+Để tạo ZIP phát hành cho máy khác, dùng chứng chỉ **Developer ID Application** và một profile xác thực đã lưu bằng `xcrun notarytool store-credentials` trong Keychain. Lệnh sau ký app cùng hai helper, gửi bản dựng cho Apple xét duyệt, gắn vé notarization rồi tạo **dist/Cen Browser Hub.zip**. [Tài liệu notarization của Apple](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
+
+~~~sh
+CEN_SIGN_IDENTITY='Developer ID Application: Tên nhà phát triển (TEAMID)' \
+CEN_NOTARY_PROFILE='cen-notary' sh scripts/package.sh --distribute
+~~~
+
 ## Tạo và sử dụng profile
 
 1. Chọn **Tạo profile**, nhập tên. Nhóm, thẻ phân loại và ghi chú là tùy chọn. Thẻ giúp tìm và lọc profile theo nhiều nhãn, phân cách bằng dấu phẩy.
@@ -23,6 +30,8 @@ sh scripts/package.sh
 4. Trong **Trình duyệt**, chọn ngôn ngữ web, trang mở đầu (mỗi URL một dòng), kích thước cửa sổ và thư mục tải xuống. Khi tự khớp ngôn ngữ theo IP đang bật, trường ngôn ngữ đóng vai trò dự phòng khi chưa xác định được quốc gia IP.
 
 Bấm **Lưu và kiểm tra IP** để đo IP và vị trí qua proxy, sau đó chọn **Lưu và mở**. **⌘Q** thoát cửa sổ quản lý trong khi tiến trình nền tiếp tục duy trì các phiên đang chạy.
+
+IP ghim cần một proxy hoặc VPN có IP đầu ra ổn định cho mọi đích đến. Khi lần xác minh gần nhất đã quá 45 giây, kết nối web mới sẽ chờ ứng dụng đo lại IP. Cột **Lần đo gần nhất** hiển thị địa chỉ và thời điểm đo. Với proxy xoay IP theo từng kết nối, trang web có thể thấy địa chỉ khác với dịch vụ đo. Khi đổi giao thức của proxy có xác thực, hãy nhập lại mật khẩu.
 
 Sau khi nhập bản sao lưu, hãy chọn lại ứng dụng trình duyệt riêng trong **Sửa profile → Chống phát hiện** nếu cần. Nếu lần đo chỉ trả về địa chỉ IP, Cen Browser Hub chỉ dùng lại vị trí đã xác minh cho chính IP đó.
 
@@ -62,7 +71,7 @@ python3 Tests/check_openvpn.py
 python3 tools/probe_server.py --cert /path/to/fullchain.pem --key /path/to/private-key.pem --port 8443
 ~~~
 
-Mở đường dẫn do máy chủ in ra trên cả hai profile để đối chiếu IP đầu ra và kiểm tra ngắt kết nối độc lập khi tải tệp lớn.
+Mở đường dẫn do máy chủ in ra trên hai profile đã ghim hai IP khác nhau. Tải một tệp ở mỗi profile và đối chiếu IP máy chủ ghi cho từng phần tải với IP đã ghim. Trong lúc tải, ngắt một proxy rồi kiểm tra profile còn lại vẫn tải đến hết. Khi nối lại proxy vừa ngắt, kiểm tra IP trước khi tiếp tục phần tải dở.
 
 ## Dữ liệu và phạm vi
 

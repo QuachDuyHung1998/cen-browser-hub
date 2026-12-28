@@ -41,7 +41,7 @@ struct Editor: View {
                     }
                 } else if tab == 1 {
                     Section {
-                        Picker("Kết nối", selection: $p.proxy.scheme) {
+                        Picker("Kết nối", selection: Binding(get: { p.proxy.scheme }, set: selectScheme)) {
                             Text("HTTP").tag(ProxyScheme.http)
                             Text("HTTPS").tag(ProxyScheme.https)
                             Text("OpenVPN").tag(ProxyScheme.openVPN)
@@ -84,7 +84,7 @@ struct Editor: View {
                     }
                     Section {
                         TextField("IP cố định", text: $p.pinnedIP, prompt: Text("Tự đo từ trình duyệt"))
-                    } footer: { Text("Để trống để đo và xác nhận IP ở lần mở đầu tiên, hoặc điền IP do nhà cung cấp cấp.") }
+                    } footer: { Text("Dùng kết nối có IP đầu ra ổn định. Điền IP do nhà cung cấp cấp hoặc để trống để xác nhận sau lần đo đầu tiên. Với proxy xoay IP, trang web có thể thấy địa chỉ khác lần đo gần nhất.") }
                 } else if tab == 2 {
                     Section {
                         Picker("Nhân trình duyệt", selection: $p.fingerprint.browser) {
@@ -200,20 +200,23 @@ struct Editor: View {
             }.disabled(saving)
         }
         .padding(22).frame(width: 630, height: 575)
-        .onChange(of: p.proxy.scheme) { old, new in
-            if old == .openVPN || new == .openVPN {
-                p.proxy.username = ""
-                p.proxy.remember = false
-                password = ""
-                quickProxy = ""
-                if new != .openVPN && p.proxy.port == 0 { p.proxy.port = 8080 }
-            }
-            syncPinAfterProxyEdit()
-        }
         .onChange(of: p.proxy.ovpnPath) { _, _ in syncPinAfterProxyEdit() }
         .onChange(of: p.proxy.host) { _, _ in syncPinAfterProxyEdit() }
         .onChange(of: p.proxy.port) { _, _ in syncPinAfterProxyEdit() }
         .onChange(of: p.proxy.username) { _, _ in syncPinAfterProxyEdit() }
+    }
+    private func selectScheme(_ scheme: ProxyScheme) {
+        let old = p.proxy.scheme
+        guard old != scheme else { return }
+        p.proxy.scheme = scheme
+        password = ""
+        quickProxy = ""
+        if old == .openVPN || scheme == .openVPN {
+            p.proxy.username = ""
+            p.proxy.remember = false
+            if scheme != .openVPN && p.proxy.port == 0 { p.proxy.port = 8080 }
+        }
+        syncPinAfterProxyEdit()
     }
     private func syncPinAfterProxyEdit() {
         var proxy = p.proxy
@@ -280,9 +283,10 @@ struct Editor: View {
                 if p.proxy.scheme != .openVPN && !quickProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && p.proxy.host.isEmpty {
                     let remember = p.proxy.remember
                     let parsed = try ProxyConfig.parse(quickProxy)
+                    if p.proxy.scheme != parsed.config.scheme { password = "" }
                     p.proxy = parsed.config
                     p.proxy.remember = parsed.config.username.isEmpty ? false : remember
-                    if password.isEmpty { password = parsed.password ?? "" }
+                    if let supplied = parsed.password, !supplied.isEmpty { password = supplied }
                     quickProxy = ""
                 }
                 try p.validate()

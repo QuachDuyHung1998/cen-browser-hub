@@ -32,6 +32,20 @@ func required<T>(_ value: T?, file: StaticString = #fileID, line: Int = #line) t
     @MainActor static func main() async {
         signal(SIGPIPE, SIG_IGN)
         do {
+            if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--http-upload-fixture",
+               let port = UInt16(CommandLine.arguments[2]), port > 0 {
+                var config = ProxyConfig()
+                config.host = "127.0.0.1"
+                config.port = Int(port)
+                let relay = Relay(config: config, password: nil)
+                let listener = try await relay.start()
+                relay.allow()
+                print(listener)
+                fflush(stdout)
+                _ = await Task.detached { FileHandle.standardInput.readDataToEndOfFile() }.value
+                relay.stop()
+                return
+            }
             if CommandLine.arguments.contains("--fingerprint-only") {
                 try await FingerprintTests.run()
                 return

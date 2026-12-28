@@ -16,3 +16,4 @@ swiftc -g -parse-as-library -I "$products/Modules" -I "$products/Bridge.build" \
 "$products/CenBrowserHubChecks" "$@"
 
 /usr/bin/python3 Tests/check_probe.py
+/usr/bin/python3 Tests/check_http_upload.py "$products/CenBrowserHubChecks"
