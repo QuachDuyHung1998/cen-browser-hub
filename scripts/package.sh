@@ -11,8 +11,20 @@ case "$#:${1:-}" in
     *) echo "Usage: sh scripts/package.sh [--distribute]" >&2; exit 2 ;;
 esac
 sh scripts/prepare-ovpnlane.sh
-swift build -c release --arch arm64
-products=$(swift build -c release --arch arm64 --show-bin-path)
+sparkle=false
+if "$distribute" && [ -n "${CEN_UPDATE_FEED:-}${CEN_UPDATE_PUBLIC_KEY:-}" ]; then
+    : "${CEN_UPDATE_PUBLIC_KEY:?Set the Sparkle public key}"
+    case "${CEN_UPDATE_FEED:-}" in https://*) ;; *) echo 'Set CEN_UPDATE_FEED to the HTTPS appcast URL' >&2; exit 2 ;; esac
+    sparkle=true
+    sh scripts/prepare-sparkle.sh
+    frameworks="$PWD/.build/sparkle/2.11.1/Sparkle.xcframework/macos-arm64_x86_64"
+    swift build --scratch-path .build/sparkle-check -c release --arch arm64 \
+        -Xswiftc -F"$frameworks" -Xlinker -F -Xlinker "$frameworks" -Xlinker -rpath -Xlinker '@executable_path/../Frameworks'
+    products=$(swift build --scratch-path .build/sparkle-check -c release --arch arm64 --show-bin-path)
+else
+    swift build -c release --arch arm64
+    products=$(swift build -c release --arch arm64 --show-bin-path)
+fi
 app="$PWD/dist/Cen Browser Hub.app"
 if "$distribute"; then
     mkdir -p "$PWD/dist"
@@ -37,6 +49,19 @@ sign() {
 }
 sign --identifier vn.cenproxy.worker "$app/Contents/Helpers/CenBrowserHubWorker"
 sign --identifier vn.cenbrowserhub.ovpnlane "$app/Contents/Helpers/ovpnlane"
+if "$sparkle"; then
+    framework="$app/Contents/Frameworks/Sparkle.framework"
+    mkdir -p "$app/Contents/Frameworks"
+    ditto "$frameworks/Sparkle.framework" "$framework"
+    install -m 644 .build/sparkle/2.11.1/LICENSE "$app/Contents/Resources/Sparkle-LICENSE"
+    plutil -insert SUFeedURL -string "$CEN_UPDATE_FEED" "$app/Contents/Info.plist"
+    plutil -insert SUPublicEDKey -string "$CEN_UPDATE_PUBLIC_KEY" "$app/Contents/Info.plist"
+    plutil -insert SUEnableAutomaticChecks -bool NO "$app/Contents/Info.plist"
+    for component in XPCServices/Downloader.xpc XPCServices/Installer.xpc Autoupdate Updater.app; do
+        sign --preserve-metadata=entitlements "$framework/Versions/B/$component"
+    done
+    sign "$framework"
+fi
 sign "$app"
 codesign --verify --deep --strict "$app"
 if "$distribute"; then

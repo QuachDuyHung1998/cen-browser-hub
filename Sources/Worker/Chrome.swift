@@ -324,9 +324,9 @@ struct ResolvedBrowser: Sendable {
                     if relay.generation != startEpoch || disconnected { break }
                 }
             }
+            guard let fallback = familyMismatchFallback else { throw lastError }
             _ = try? await call("Target.closeTarget", ["targetId": target], timeout: 3)
-            if let fallback = familyMismatchFallback { return fallback }
-            throw lastError
+            return fallback
         } catch {
             _ = try? await call("Target.closeTarget", ["targetId": target], timeout: 3)
             throw error
@@ -338,8 +338,21 @@ struct ResolvedBrowser: Sendable {
         let transfers = relay.probeTransfers
         let sep = endpoint.path.contains("?") ? "&" : "?"
         let url = "https://\(endpoint.host)\(endpoint.path)\(sep)check=\(UUID().uuidString)"
-        let nav = try await call("Page.navigate", ["url": url], session: session, timeout: 12)
-        guard nav["errorText"] == nil else { throw Problem("Dịch vụ đo IP không truy cập được qua proxy.") }
+        let nav: Object
+        do { nav = try await call("Page.navigate", ["url": url], session: session, timeout: 12) }
+        catch {
+            if let reason = relay.probeProblem { throw Problem(reason) }
+            if relay.vpn != nil && !disconnected {
+                throw Problem("Không nhận được phản hồi từ \(endpoint.host) qua OpenVPN. Kiểm tra DNS và kết nối VPN.")
+            }
+            throw error
+        }
+        if let reason = nav["errorText"] as? String {
+            if let problem = relay.probeProblem { throw Problem(problem) }
+            let route = relay.vpn == nil ? "proxy" : "OpenVPN"
+            let code = reason.range(of: #"^net::ERR_[A-Z0-9_]{1,64}$"#, options: .regularExpression) != nil ? " (\(reason))" : ""
+            throw Problem("Không truy cập được \(endpoint.host) qua \(route)\(code).")
+        }
         let script = "location.href === '\(url)' && document.readyState === 'complete' ? (document.querySelector('pre')?.textContent ?? document.body?.innerText ?? '').slice(0, 2048) : null"
         let deadline = Date().addingTimeInterval(8)
         while Date() < deadline {
@@ -485,8 +498,7 @@ enum ChromeLaunch {
         }
     }
 
-    static func prepare(_ p: Profile, root: URL = Paths.root, downloadsRoot: URL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]) throws -> URL {
-        let dir = root.appendingPathComponent("Profiles/\(p.id.uuidString)")
+    private static func requireIdle(_ dir: URL) throws {
         let fm = FileManager.default
         let lockPath = dir.appendingPathComponent("SingletonLock").path
         if let target = try? fm.destinationOfSymbolicLink(atPath: lockPath),
@@ -496,6 +508,45 @@ enum ChromeLaunch {
             // Chrome owns stale-lock recovery. Never edit its preferences while it is running.
             throw Problem("Thư mục profile đang được trình duyệt sử dụng. Hãy đóng đúng phiên đó rồi thử lại.")
         }
+    }
+
+    static func diskUsage(for id: UUID, clear: Bool, root: URL = Paths.root) throws -> DiskUsage {
+        let fm = FileManager.default
+        let resolvedRoot = root.resolvingSymlinksInPath()
+        let dir = resolvedRoot.appendingPathComponent("Profiles/\(id.uuidString)", isDirectory: true)
+        guard dir.resolvingSymlinksInPath().path == dir.path
+        else { throw Problem("Thư mục profile là liên kết. Không thể dọn tự động.") }
+        let names = ["Default/Cache", "Default/Code Cache", "Default/GPUCache", "ShaderCache", "GrShaderCache"]
+        let cacheDirs = names.map { dir.appendingPathComponent($0, isDirectory: true) }
+        let cachePaths = names.map { "/Profiles/\(id.uuidString)/\($0)/" }
+        if clear {
+            try requireIdle(dir)
+            for cache in cacheDirs where fm.fileExists(atPath: cache.path) {
+                guard cache.resolvingSymlinksInPath().path.hasPrefix(dir.resolvingSymlinksInPath().path + "/"),
+                      (try cache.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink != true,
+                      (try cache.deletingLastPathComponent().resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink != true
+                else { throw Problem("Bỏ qua cache có liên kết.") }
+                try fm.removeItem(at: cache)
+            }
+        }
+        var total: Int64 = 0, cache: Int64 = 0
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey]
+        if let files = fm.enumerator(at: dir, includingPropertiesForKeys: Array(keys)) {
+            for case let url as URL in files {
+                guard let info = try? url.resourceValues(forKeys: keys), info.isRegularFile == true, info.isSymbolicLink != true else { continue }
+                let bytes = Int64(info.fileSize ?? 0)
+                total += bytes
+                let path = url.path
+                if cachePaths.contains(where: { path.contains($0) }) { cache += bytes }
+            }
+        }
+        return DiskUsage(total: total, cache: cache)
+    }
+
+    static func prepare(_ p: Profile, root: URL = Paths.root, downloadsRoot: URL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]) throws -> URL {
+        let dir = root.appendingPathComponent("Profiles/\(p.id.uuidString)")
+        let fm = FileManager.default
+        try requireIdle(dir)
         let sub = dir.appendingPathComponent("Default")
         try Paths.privateDirectory(sub)
         let downloads = p.downloads.isEmpty ? Paths.productDirectory(in: downloadsRoot).appendingPathComponent(p.id.uuidString) : URL(fileURLWithPath: p.downloads)
@@ -526,6 +577,7 @@ enum ChromeLaunch {
     static func removeData(for id: UUID, root: URL = Paths.root, downloadsRoot: URL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]) throws {
         let fm = FileManager.default
         let dir = root.appendingPathComponent("Profiles/\(id.uuidString)")
+        try requireIdle(dir)
         do {
             try fm.removeItem(at: dir)
         } catch let error as CocoaError where [.fileNoSuchFile, .fileReadNoSuchFile].contains(error.code) {

@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-public let currentWorkerVersion = 10
+public let currentWorkerVersion = 13
 
 public struct Problem: LocalizedError {
     public let errorDescription: String?
@@ -31,12 +31,37 @@ public struct ProxyConfig: Sendable, Codable, Equatable {
     public var username = ""
     public var remember = false
     public var ovpnPath = ""
+    public var vpnDNS = ""
+    public var useGoogleDNSFallback = true
+    public var expiresAt: Date?
     public init() {}
 
     public func hasSameEndpoint(as other: ProxyConfig) -> Bool {
         guard scheme == other.scheme, username == other.username else { return false }
         if scheme == .openVPN { return ovpnPath == other.ovpnPath }
         return host == other.host && port == other.port
+    }
+
+    // DNS changes require a new tunnel but do not change the VPN credentials or expected IP.
+    public func hasSameRoute(as other: ProxyConfig) -> Bool {
+        guard hasSameEndpoint(as: other) else { return false }
+        guard scheme == .openVPN else { return true }
+        return vpnDNS == other.vpnDNS && (!vpnDNS.isEmpty || useGoogleDNSFallback == other.useGoogleDNSFallback)
+    }
+
+    public func vpnDNSServers() throws -> [String] {
+        let parts = vpnDNS.split { $0 == "," || $0 == ";" || $0.isWhitespace }
+        guard parts.count <= 3 else { throw Problem("Chỉ nhập tối đa 3 máy chủ DNS cho OpenVPN.") }
+        var addresses = [String]()
+        for part in parts {
+            guard let ip = canonicalIP(String(part)), !["0.0.0.0", "::", "::1", "255.255.255.255"].contains(ip),
+                  !ip.hasPrefix("127."), !(ip.contains(":") && ip.hasPrefix("ff")),
+                  !(224...239).contains(Int(ip.prefix(while: { $0 != "." })) ?? -1) else {
+                throw Problem("DNS của OpenVPN cần địa chỉ IP hợp lệ. Để trống nếu dùng DNS do VPN cấp.")
+            }
+            if !addresses.contains(ip) { addresses.append(ip) }
+        }
+        return addresses
     }
 
     public var endpointLabel: String {
@@ -55,20 +80,26 @@ public struct ProxyConfig: Sendable, Codable, Equatable {
         username = try fields.decode(String.self, forKey: .username)
         remember = try fields.decode(Bool.self, forKey: .remember)
         ovpnPath = try fields.decodeIfPresent(String.self, forKey: .ovpnPath) ?? ""
+        vpnDNS = try fields.decodeIfPresent(String.self, forKey: .vpnDNS) ?? ""
+        useGoogleDNSFallback = try fields.decodeIfPresent(Bool.self, forKey: .useGoogleDNSFallback) ?? true
+        expiresAt = try fields.decodeIfPresent(Date.self, forKey: .expiresAt)
     }
 
     public static func parse(_ raw: String) throws -> (config: ProxyConfig, password: String?) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw Problem("Nhập chuỗi proxy cần điền.") }
         let lower = text.lowercased()
-        if lower.hasPrefix("socks") {
+        let hasScheme = lower.range(of: #"^[a-z][a-z0-9+.-]*://"#, options: .regularExpression) != nil
+        if hasScheme && lower.hasPrefix("socks") {
             throw Problem("Cen Browser Hub chỉ hỗ trợ giao thức proxy HTTP hoặc HTTPS (không hỗ trợ SOCKS).")
         }
         var config = ProxyConfig()
         var password: String?
 
-        if lower.contains("://") || text.contains("@") {
-            let normalized = lower.contains("://") ? text : "http://\(text)"
+        // In host:port:user:password, everything after the third colon is literal.
+        let colonForm = text.range(of: #"^(?:\[[^\]]+\]|[^:@]+):[0-9]+:[^:]*:"#, options: .regularExpression) != nil
+        if hasScheme || (!colonForm && text.contains("@")) {
+            let normalized = hasScheme ? text : "http://\(text)"
             guard let comp = URLComponents(string: normalized),
                   let rawScheme = comp.scheme?.lowercased(),
                   let parsedScheme = ProxyScheme(rawValue: rawScheme), parsedScheme != .openVPN,
@@ -140,6 +171,10 @@ public struct ProxyConfig: Sendable, Codable, Equatable {
 public struct Profile: Sendable, Codable, Identifiable, Equatable {
     public var id = UUID()
     public var name = ""
+    public var email = ""
+    public var favorite = false
+    public var lastOpenedAt: Date?
+    public var history = [ConnectionEvent]()
     public var group = ""
     public var tags = ""
     public var note = ""
@@ -164,6 +199,10 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
         let decodedID = try c.decode(UUID.self, forKey: .id)
         id = decodedID
         name = try c.decode(String.self, forKey: .name)
+        email = try c.decodeIfPresent(String.self, forKey: .email) ?? ""
+        favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
+        lastOpenedAt = try c.decodeIfPresent(Date.self, forKey: .lastOpenedAt)
+        history = try c.decodeIfPresent([ConnectionEvent].self, forKey: .history) ?? []
         group = try c.decodeIfPresent(String.self, forKey: .group) ?? ""
         tags = try c.decodeIfPresent(String.self, forKey: .tags) ?? ""
         note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
@@ -216,6 +255,9 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
     public mutating func validate(allowMissingVPNFile: Bool = false) throws {
         name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { throw Problem("Nhập tên profile.") }
+        email = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard email.isEmpty || (email.utf8.count <= 320 && email.range(of: #"^[^\s@]+@[^\s@]+$"#, options: .regularExpression) != nil)
+        else { throw Problem("Email của profile không hợp lệ.") }
         proxy.host = proxy.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if proxy.host.hasPrefix("["), proxy.host.hasSuffix("]") {
             proxy.host = String(proxy.host.dropFirst().dropLast())
@@ -229,9 +271,11 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
             }
             proxy.host = ""
             proxy.port = 0
+            proxy.vpnDNS = try proxy.vpnDNSServers().joined(separator: ", ")
         } else {
             guard validHost, (1...65535).contains(proxy.port) else { throw Problem("Nhập tên máy chủ hoặc IP của proxy và cổng hợp lệ.") }
             proxy.ovpnPath = ""
+            proxy.vpnDNS = ""
         }
         guard (proxy.scheme == .openVPN || !proxy.username.contains(":")),
               !proxy.username.utf8.contains(0), !proxy.username.contains(where: \.isNewline) else { throw Problem("Tên đăng nhập không hợp lệ.") }
@@ -267,7 +311,7 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
 }
 
 public struct ProfileBackup: Sendable, Codable {
-    public var version = 2
+    public var version = 3
     public var exportedAt = Date()
     public var profiles: [Profile]
     public init(profiles: [Profile]) {
@@ -276,6 +320,7 @@ public struct ProfileBackup: Sendable, Codable {
             clean.proxy.remember = false
             clean.proxy.ovpnPath = ""
             clean.fingerprint.customBrowserPath = ""
+            clean.history = []
             return clean
         }
     }
@@ -338,6 +383,7 @@ public struct Row: Sendable, Codable, Identifiable, Equatable {
 
 public enum Action: String, Sendable, Codable {
     case list, save, delete, importProfiles, open, check, pin, retry, close, shutdown
+    case restart, setGroup, favorite, clearHistory, diskUsage, clearCache, restore, saveProxy, removeProxy
 }
 
 public struct Request: Sendable, Codable {
@@ -347,6 +393,13 @@ public struct Request: Sendable, Codable {
     public var profiles: [Profile]?
     public var password: String?
     public var removeData: Bool?
+    public var ids: [UUID]?
+    public var group: String?
+    public var proxyEntry: ProxyEntry?
+    public var snapshot: UUID?
+    public var keepDownloads: Bool?
+    public var isNew: Bool?
+    public var supportsPages: Bool? = true
     public init(_ action: Action, id: UUID? = nil, profile: Profile? = nil, profiles: [Profile]? = nil, password: String? = nil, removeData: Bool? = nil) {
         self.action = action; self.id = id; self.profile = profile
         self.profiles = profiles; self.password = password; self.removeData = removeData
@@ -361,6 +414,15 @@ public struct Reply: Sendable, Codable {
     public var rows: [Row]
     public var importedCount: Int?
     public var error: String?
+    public var snapshot: UUID?
+    public var unchanged: Bool?
+    public var sequence: UInt64?
+    public var workerID: UUID?
+    public var usage: DiskUsage?
+    public var proxies: [ProxyEntry]?
+    public var recovery: String?
+    public var backups: [BackupInfo]?
+    public var moreRows: Bool?
     public init(_ rows: [Row] = [], importedCount: Int? = nil, antidetectAvailable: Bool? = nil, antidetectName: String? = nil, error: String? = nil) {
         self.rows = rows; self.importedCount = importedCount
         self.antidetectAvailable = antidetectAvailable; self.antidetectName = antidetectName

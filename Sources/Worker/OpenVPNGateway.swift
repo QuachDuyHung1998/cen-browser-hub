@@ -11,26 +11,28 @@ final class OpenVPNGateway: @unchecked Sendable {
     private var control: FileHandle?
     private var port: UInt16?
     private var connected = false
+    private var missingDNS = false
+    private var ipv6Only = false
     private var stopped = false
     private var failure: String?
+    private(set) var usingGoogleDNSFallback = false
     var onDisconnect: ((String) -> Void)?
 
-    init(config: ProxyConfig, password: String?) {
+    init(config: ProxyConfig, password: String?, executable: URL? = nil) {
         self.config = config
         self.password = password
         let worker = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
-        self.executable = worker.deletingLastPathComponent().appendingPathComponent("ovpnlane")
+        self.executable = executable ?? worker.deletingLastPathComponent().appendingPathComponent("ovpnlane")
     }
 
     var readyPort: UInt16? {
-        connected && !stopped && process?.isRunning == true ? port : nil
+        connected && !missingDNS && !stopped && process?.isRunning == true ? port : nil
     }
 
     @MainActor func start() async throws {
         guard !stopped else { throw Problem("Phiên OpenVPN đã đóng.") }
         if readyPort != nil { return }
-        discardProcess()
-        failure = nil
+        usingGoogleDNSFallback = false
         guard password?.utf8.contains(0) != true else { throw Problem("Mật khẩu OpenVPN chứa ký tự không hợp lệ.") }
         let file = URL(fileURLWithPath: config.ovpnPath)
         guard !config.ovpnPath.isEmpty, file.pathExtension.lowercased() == "ovpn",
@@ -41,6 +43,38 @@ final class OpenVPNGateway: @unchecked Sendable {
         guard FileManager.default.isExecutableFile(atPath: executable.path) else {
             throw Problem("Thiếu OvpnLane trong ứng dụng. Hãy mở bản Cen Browser Hub đã đóng gói.")
         }
+        let servers = try config.vpnDNSServers()
+        try await connect(file, dns: servers)
+        guard missingDNS else { return }
+
+        // --dns overrides pushed settings. Retry once only after a confirmed empty list,
+        // never on login failures, DNS timeouts or individual unreachable sites.
+        let first = process
+        discardProcess()
+        guard servers.isEmpty && config.useGoogleDNSFallback else {
+            let reason = servers.isEmpty ? "Máy chủ OpenVPN không cấp DNS dùng được." : "DNS đã chọn không phù hợp với mạng của VPN."
+            throw Problem("\(reason) Vào Sửa profile → Proxy → OpenVPN → Chọn DNS, rồi kiểm tra lại IP.")
+        }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while first?.isRunning == true && !stopped {
+            guard ContinuousClock.now < deadline else { throw Problem("OpenVPN chưa đóng kết nối cũ để dùng DNS dự phòng. Hãy thử lại.") }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard !stopped else { throw Problem("Phiên OpenVPN đã đóng.") }
+        let google = ipv6Only ? ["2001:4860:4860::8888", "2001:4860:4860::8844"] : ["8.8.8.8", "8.8.4.4"]
+        try await connect(file, dns: google)
+        guard !missingDNS else {
+            discardProcess()
+            throw Problem("OpenVPN không dùng được Google DNS dự phòng. Chọn DNS khác trong Sửa profile → Proxy → OpenVPN.")
+        }
+        usingGoogleDNSFallback = true
+    }
+
+    @MainActor private func connect(_ file: URL, dns: [String]) async throws {
+        discardProcess()
+        failure = nil
+        missingDNS = false
+        ipv6Only = false
         // EOF also occurs if the worker crashes. Keep shell code fixed and pass paths as arguments.
         let supervise = """
         exec 3<&0
@@ -58,6 +92,7 @@ final class OpenVPNGateway: @unchecked Sendable {
         child.executableURL = URL(fileURLWithPath: "/bin/sh")
         child.arguments = ["-c", supervise, "cenbrowserhub-vpn", executable.path, "--config", file.path,
                            "--listen", "127.0.0.1:0", "--non-interactive", "--connect-timeout", "30"]
+                          + dns.flatMap { ["--dns", $0] }
         var environment = ["PATH": "/usr/bin:/bin", "RUST_LOG": "ovpnlane=info"]
         if !config.username.isEmpty {
             environment["OVPN_USER"] = config.username
@@ -97,6 +132,7 @@ final class OpenVPNGateway: @unchecked Sendable {
             let deadline = ContinuousClock.now + .seconds(35)
             while process === child && readyPort == nil {
                 if let failure { throw Problem(failure) }
+                if connected && missingDNS { return }
                 guard ContinuousClock.now < deadline else { throw Problem("OpenVPN chưa kết nối được. Kiểm tra máy chủ và thông tin đăng nhập.") }
                 try await Task.sleep(nanoseconds: 80_000_000)
             }
@@ -109,6 +145,11 @@ final class OpenVPNGateway: @unchecked Sendable {
 
     private func consume(_ line: String) {
         guard !stopped else { return }
+        // OvpnLane reports the effective resolver list before CONNECTED. Never persist raw logs.
+        if line.contains("VPN packet tunnel ready") {
+            missingDNS = line.contains("dns=[]")
+            ipv6Only = line.contains("ipv4=None") && line.contains("ipv6=Some(")
+        }
         if line.contains("SOCKS5 listening; connections require VPN readiness"),
            let address = line.range(of: "address=127.0.0.1:"),
            let assigned = UInt16(line[address.upperBound...].prefix(while: { $0.isNumber })), assigned > 0 {

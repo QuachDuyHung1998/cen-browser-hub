@@ -1,0 +1,26 @@
+name: macOS checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check local dependencies
+        run: |
+          test "$(uname -m)" = arm64
+          test -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+      - name: Test profiles, desktop, relay and browser
+        run: sh scripts/test.sh
+      - name: Build and verify local app
+        run: sh scripts/package.sh

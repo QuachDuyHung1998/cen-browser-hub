@@ -29,6 +29,104 @@ enum OpenVPNTests {
         try expectFalse(saved.proxy.hasSameEndpoint(as: changed.proxy))
         try expectThrows(try store.save(changed, newPassword: nil, reserved: [:]))
         try expectThrows(try ProxyConfig.parse("openvpn://example.org:1194"))
+        let oldConfig = Data(#"{"scheme":"openvpn","host":"","port":0,"username":"","remember":false}"#.utf8)
+        let decoded = try JSONDecoder().decode(ProxyConfig.self, from: oldConfig)
+        try expectEqual(try decoded.vpnDNSServers(), [])
+        try expect(decoded.useGoogleDNSFallback)
+        var manualOnly = decoded
+        manualOnly.useGoogleDNSFallback = false
+        try expectFalse(manualOnly.hasSameRoute(as: decoded))
+        for invalid in ["bad.example", "127.0.0.1", "::", "::1", "::ffff:127.0.0.1", "224.1.2.3", "ff02::1", "1.1.1.1 --help", "1.1.1.1 8.8.8.8 9.9.9.9 1.0.0.1"] {
+            changed.proxy.vpnDNS = invalid
+            try expectThrows(try changed.validate())
+        }
+        try store.record(for: saved, measured: "192.0.2.9", expected: "", pin: true, geo: GeoSnapshot(), reserved: [:])
+        let pinned = try required(store.profiles.first)
+        changed = pinned
+        changed.proxy.vpnDNS = "10.8.0.1; 2001:db8:0::1, 10.8.0.1"
+        try expect(pinned.proxy.hasSameEndpoint(as: changed.proxy))
+        try expectFalse(pinned.proxy.hasSameRoute(as: changed.proxy))
+        try store.save(changed, newPassword: nil, reserved: [:])
+        let edited = try required(store.profiles.first)
+        try expectEqual(edited.proxy.vpnDNS, "10.8.0.1, 2001:db8::1")
+        try expectEqual(edited.pinnedIP, "192.0.2.9")
+        try expectEqual(try store.password(edited), "vpn-password")
+        try expectEqual(edited.lastIP, "")
+        try expectNil(edited.checkedAt)
+        try store.record(for: pinned, measured: "192.0.2.9", expected: pinned.pinnedIP, pin: false, geo: GeoSnapshot(), reserved: [:])
+        try expectEqual(store.profiles.first?.lastIP, "")
+        let exported = try ProfileBackup(profiles: [edited]).encoded()
+        try expectEqual(try ProfileBackup.decode(exported).first?.proxy.vpnDNS, edited.proxy.vpnDNS)
+        changed.proxy.scheme = .http
+        changed.proxy.host = "proxy.test"
+        changed.proxy.port = 8000
+        try changed.validate()
+        try expectEqual(changed.proxy.vpnDNS, "")
+    }
+
+    @MainActor static func measurements(root: URL, spki: String, antidetect: Bool) async throws {
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("vpn_fixture.py")
+        let helper = root.appendingPathComponent("vpn-fixture")
+        try FileManager.default.copyItem(at: source, to: helper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        let config = root.appendingPathComponent("test profile.ovpn")
+        let attempts = root.appendingPathComponent("vpn-attempts")
+        let store = try Storage(root: root.appendingPathComponent("vpn-db"))
+        let coordinator = Coordinator(storage: store, makeBrowser: { profile, port, scratch in
+            let data = try required(scratch) // .check must never launch a regular profile
+            let browser = try ChromeLaunch.resolveBrowser(for: profile)
+            let args = ["--headless=new", "--ignore-certificate-errors-spki-list=\(spki)"] +
+                ChromeLaunch.arguments(profile: profile, dir: data, port: port, isAntidetect: browser.isAntidetect)
+            return (try ChromePipe(binary: browser.executablePath, arguments: args, timezone: "UTC"), browser)
+        }, makeRelay: { Relay(config: $0, password: $1, vpnExecutable: helper) })
+        var profile = Profile()
+        profile.name = "VPN DNS"
+        profile.fingerprint.browser = antidetect ? .antidetect : .chrome
+        profile.proxy.scheme = .openVPN
+        profile.proxy.ovpnPath = config.path
+        try store.save(profile, newPassword: nil, reserved: [:])
+        func check(_ mode: String, dns: String = "", fallback: Bool = true, launches: String = "auto") async throws -> Reply {
+            try Data(mode.utf8).write(to: config)
+            try Data().write(to: attempts)
+            var update = try required(store.profiles.first)
+            update.proxy.vpnDNS = dns
+            update.proxy.useGoogleDNSFallback = fallback
+            try store.save(update, newPassword: nil, reserved: [:])
+            let reply = await coordinator.handle(Request(.check, id: profile.id))
+            let actual = try String(contentsOf: attempts, encoding: .utf8)
+            try expectEqual(actual, launches + "\n")
+            return reply
+        }
+        let missing = try await check("missing", fallback: false)
+        try expect(missing.error?.contains("Chọn DNS") == true, missing.error ?? "missing DNS")
+        try expectEqual(missing.rows.first?.phase, .stopped)
+        try expectEqual(missing.rows.first?.profile.history.first?.message, missing.error)
+        let denied = try await check("auth")
+        try expect(denied.error?.contains("xác thực") == true, denied.error ?? "expected auth failure")
+        let incompatible = try await check("incompatible", dns: "2001:db8::2", launches: "2001:db8::2")
+        try expect(incompatible.error?.contains("không phù hợp") == true)
+        let failedFallback = try await check("incompatible", launches: "auto\n8.8.8.8,8.8.4.4")
+        try expect(failedFallback.error?.contains("Google DNS") == true)
+        for (mode, code) in [("unreachable", 4), ("refused", 5)] {
+            let failed = try await check(mode)
+            try expect(failed.error?.contains("SOCKS \(code)") == true, failed.error ?? "lost SOCKS error")
+            try expectEqual(failed.rows.first?.phase, .stopped)
+        }
+        let pushed = try await check("pushed")
+        try expectNil(pushed.error)
+        try expectEqual(pushed.rows.first?.measured, "192.0.2.18")
+        try expectEqual(pushed.rows.first?.profile.history.first?.message, "Đo IP thành công")
+        let fallback = try await check("missing", launches: "auto\n8.8.8.8,8.8.4.4")
+        try expectNil(fallback.error)
+        try expectEqual(fallback.rows.first?.measured, "192.0.2.18")
+        try expect(fallback.rows.first?.profile.history.first?.message.contains("Google DNS dự phòng") == true)
+        let ipv6 = try await check("ipv6", launches: "auto\n2001:4860:4860::8888,2001:4860:4860::8844")
+        try expectNil(ipv6.error)
+        try expectEqual(ipv6.rows.first?.measured, "192.0.2.18")
+        let manual = try await check("missing", dns: "10.8.0.1; 10.8.0.2", launches: "10.8.0.1,10.8.0.2")
+        try expectNil(manual.error)
+        try expectEqual(manual.rows.first?.phase, .awaitingPin)
+        try expectEqual(manual.rows.first?.measured, "192.0.2.18")
     }
 
     // Optional isolated server fixture: VPN DNS resolves all test domains to its HTTPS origin.

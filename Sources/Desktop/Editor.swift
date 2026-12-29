@@ -32,6 +32,7 @@ struct Editor: View {
                 if tab == 0 {
                     Section {
                         TextField("Tên profile", text: $p.name)
+                        TextField("Email", text: $p.email, prompt: Text("ten@example.com"))
                         TextField("Nhóm", text: $p.group)
                         TextField("Thẻ phân loại", text: $p.tags, prompt: Text("YouTube, đang làm, ưu tiên"))
                             .help("Gắn nhiều nhãn để tìm và lọc profile trong màn hình quản lý.")
@@ -53,7 +54,30 @@ struct Editor: View {
                                 Spacer()
                                 Button("Chọn tệp .ovpn…") { pickVPNFile() }
                             }
+                            HStack {
+                                TextField("DNS qua VPN", text: $p.proxy.vpnDNS, prompt: Text("Tự động theo máy chủ VPN"))
+                                Menu("Chọn DNS") {
+                                    Button("Tự động theo VPN") { p.proxy.vpnDNS = "" }
+                                    Button("Cloudflare (1.1.1.1, 1.0.0.1)") { p.proxy.vpnDNS = "1.1.1.1, 1.0.0.1" }
+                                    Button("Google (8.8.8.8, 8.8.4.4)") { p.proxy.vpnDNS = "8.8.8.8, 8.8.4.4" }
+                                }.fixedSize()
+                            }
+                            if p.proxy.vpnDNS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Toggle("Dùng Google DNS khi VPN không cấp DNS", isOn: $p.proxy.useGoogleDNSFallback)
+                            }
                         } else {
+                            if !model.proxies.isEmpty {
+                                Menu("Chọn từ thư viện proxy") {
+                                    ForEach(model.proxies) { entry in
+                                        Button(entry.config.endpointLabel + "  " + entry.config.username) {
+                                            p.proxy = entry.config
+                                            password = ""
+                                            quickProxy = ""
+                                            syncPinAfterProxyEdit()
+                                        }
+                                    }
+                                }
+                            }
                             HStack {
                                 TextField("Dán nhanh", text: $quickProxy, prompt: Text("host:port:user:pass hoặc http://user:pass@host:port"))
                                     .onSubmit { applyQuickProxy() }
@@ -71,11 +95,16 @@ struct Editor: View {
                                                      ? "Để trống để giữ mật khẩu hiện tại" : "Nhập mật khẩu"))
                             Toggle("Ghi nhớ trong macOS Keychain", isOn: $p.proxy.remember)
                         }
+                        if let item = model.proxies.first(where: { $0.config.hasSameEndpoint(as: p.proxy) }) {
+                            LabeledContent("Hạn trong thư viện", value: item.config.expiresAt?.formatted(date: .numeric, time: .omitted) ?? "Chưa đặt")
+                        } else {
+                            ExpiryField(date: $p.proxy.expiresAt)
+                        }
                     } header: {
                         Text("Kết nối của profile")
                     } footer: {
                         if p.proxy.scheme == .openVPN {
-                            Text("VPN chỉ dùng cho profile này. Giữ tệp .ovpn và các tệp chứng chỉ đi kèm ở vị trí đã chọn.")
+                            Text("Để trống để ưu tiên DNS của VPN hoặc nhập tối đa 3 IP, cách nhau bằng dấu phẩy. Nhà cung cấp DNS được dùng sẽ nhận tên miền qua đường hầm VPN.")
                         } else if p.proxy.scheme == .http {
                             Text("Phổ biến nhất (http://). Các trang HTTPS vẫn được mã hóa TLS đầu-cuối; xác thực Basic gửi qua kết nối HTTP tới proxy.")
                         } else {
@@ -219,14 +248,7 @@ struct Editor: View {
         syncPinAfterProxyEdit()
     }
     private func syncPinAfterProxyEdit() {
-        var proxy = p.proxy
-        proxy.host = proxy.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let sameEndpoint = proxy.hasSameEndpoint(as: initial.proxy)
-        if sameEndpoint {
-            if p.pinnedIP.isEmpty { p.pinnedIP = initial.pinnedIP }
-        } else if p.pinnedIP == initial.pinnedIP {
-            p.pinnedIP = ""
-        }
+        p.updatePin(afterEditing: initial)
     }
     private func applyQuickProxy() {
         do {
@@ -280,17 +302,18 @@ struct Editor: View {
         Task {
             defer { saving = false }
             do {
-                if p.proxy.scheme != .openVPN && !quickProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && p.proxy.host.isEmpty {
+                if p.proxy.scheme != .openVPN && !quickProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let remember = p.proxy.remember
                     let parsed = try ProxyConfig.parse(quickProxy)
-                    if p.proxy.scheme != parsed.config.scheme { password = "" }
+                    if !p.proxy.hasSameEndpoint(as: parsed.config) { password = "" }
                     p.proxy = parsed.config
                     p.proxy.remember = parsed.config.username.isEmpty ? false : remember
                     if let supplied = parsed.password, !supplied.isEmpty { password = supplied }
                     quickProxy = ""
+                    syncPinAfterProxyEdit()
                 }
                 try p.validate()
-                try await model.save(p, password: password.isEmpty ? nil : password, openAfter: open)
+                try await model.save(p, password: password.isEmpty ? nil : password, openAfter: open, isNew: isNew)
                 onSaved()
             } catch { self.error = error.localizedDescription }
         }

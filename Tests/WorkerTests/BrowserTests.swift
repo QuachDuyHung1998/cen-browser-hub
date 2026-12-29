@@ -22,6 +22,8 @@ final class BrowserTests {
         }
         let ports = try JSONDecoder().decode([Int].self, from: output.fileHandleForReading.availableData)
         let spki = try String(contentsOf: root.appendingPathComponent("spki"), encoding: .utf8)
+        try await OpenVPNTests.measurements(root: root, spki: spki, antidetect: antidetect)
+        print("PASS isolated OpenVPN DNS selection, SOCKS failures and headless IP checks")
         let cert = try Data(contentsOf: root.appendingPathComponent("cert.der"))
         var browsers = [UUID: ChromePipe]()
         let db = try Storage(root: root.appendingPathComponent("db"))
@@ -74,10 +76,18 @@ final class BrowserTests {
         let b = try await make("B", ports[1], .http)
         var cleanupIDs = [a.id, b.id]
         do {
-            async let openA = perform(.open, a.id)
+            let pendingCheck = Task { @MainActor in await c.handle(Request(.check, id: a.id)) }
+            for _ in 0..<100 where c.rows().first?.phase != .checking { try await Task.sleep(nanoseconds: 5_000_000) }
+            try expectEqual(c.rows().first?.phase, .checking)
+            _ = await c.handle(Request(.close, id: a.id))
+            _ = await pendingCheck.value
+            try expectEqual(c.rows().first?.phase, .stopped)
+            try expectNil(browsers[a.id])
+            async let openA = perform(.check, a.id)
             async let openB = perform(.open, b.id)
             let (seenA, seenB) = try await (openA, openB)
             try expectEqual(seenA.phase, .awaitingPin); try expectEqual(seenB.phase, .awaitingPin)
+            try expectNil(browsers[a.id])
             try expectFalse(fm.fileExists(atPath: root.appendingPathComponent("requests").path))
             let partiallyOpened = try await perform(.pin, a.id)
             try expectEqual(partiallyOpened.phase, .ready)
@@ -90,6 +100,19 @@ final class BrowserTests {
             try expectEqual(try await eval(a, "window.firstRead") as? [String], ["en-US", "en-US", "en-US", "America/New_York"])
             let jp = ["ja-JP", "ja-JP", "ja-JP", "Asia/Tokyo"]
             try expectEqual(try await eval(b, "window.firstRead") as? [String], jp)
+            var change = try required(db.profiles.first { $0.id == a.id })
+            let currentPin = change.pinnedIP
+            change.pinnedIP = "192.0.2.77"
+            try db.save(change, newPassword: nil, reserved: [:])
+            let changed = try await perform(.check, a.id)
+            try expect(changed.pending)
+            try expectEqual(changed.displayedPin, currentPin)
+            try expectEqual(changed.latestMeasurement, currentPin)
+            try expectEqual(changed.profile.pinnedIP, "192.0.2.77")
+            change = changed.profile
+            change.pinnedIP = currentPin
+            try db.save(change, newPassword: nil, reserved: [:])
+            try expectFalse(try await perform(.check, a.id).pending)
             let chromeB = try required(browsers[b.id])
             func verifyJapaneseTab(_ id: String) async throws {
                 let session = try await chromeB.session(for: id)
@@ -187,7 +210,15 @@ final class BrowserTests {
             for _ in 0..<80 where c.rows().first(where: { $0.id == a.id })?.phase != .stopped {
                 try await Task.sleep(nanoseconds: 50_000_000)
             }
+            let pinnedCheck = try await perform(.check, a.id)
+            try expectEqual(pinnedCheck.phase, .stopped)
+            try expect(browsers[a.id]?.exited == true)
             _ = try await perform(.open, a.id)
+            let previousPID = browsers[a.id]?.pid
+            let restarted = try await perform(.restart, a.id)
+            try expectEqual(restarted.phase, .ready)
+            try expectDifferent(previousPID, browsers[a.id]?.pid)
+            try expectPresent(restarted.profile.lastOpenedAt)
             let cookieA = try await eval(a, "document.cookie") as? String
             try expect(cookieA?.contains("profile=A") == true)
             let tzAReopen = try await eval(a, "Intl.DateTimeFormat().resolvedOptions().timeZone") as? String

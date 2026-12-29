@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 import Core
 import Darwin
 
+#if !DASHBOARD_CHECKS
 @main struct CenBrowserHubApp: App {
     @StateObject var model = Dashboard()
     init() {
@@ -15,6 +16,10 @@ import Darwin
             Home(model: model)
                 .frame(minWidth: 980, minHeight: 580)
                 .task { await model.start() }
+                .task {
+                    await model.updates.check(background: true)
+                    if model.updates.available { model.alert = model.updates.status }
+                }
         }
         .defaultSize(width: 1200, height: 760)
         .commands {
@@ -30,8 +35,10 @@ import Darwin
         }
     }
 }
+#endif
 
 @MainActor final class Dashboard: ObservableObject {
+    let updates = Updates()
     @Published var rows: [Row] = []
     @Published var editor: Profile?
     @Published var alert: String?
@@ -40,16 +47,43 @@ import Darwin
     @Published var antidetectAvailable = false
     @Published var antidetectName: String?
     @Published var working = Set<UUID>()
+    @Published var recovery: String?
+    @Published var backups = [BackupInfo]()
+    @Published var proxies = [ProxyEntry]()
+    @Published var sheet: HubSheet?
+    @Published var importing: ImportPlan?
+    @Published var batchProgress: String?
+    @Published var usages = [UUID: DiskUsage]()
+    private var snapshot: UUID?
+    private var lastSequence: UInt64 = 0
+    private var workerID: UUID?
+    private var operations = [UUID: UUID]()
+    typealias Transport = @Sendable (Request, String) async throws -> Reply
+    private let transport: Transport
+    init(transport: @escaping Transport = { request, path in
+        try await Task.detached(priority: .userInitiated) { try LocalIPC.call(request, socketPath: path) }.value
+    }) { self.transport = transport }
     var starting = false
     private var pollingTask: Task<Void, Never>?
     private let outdatedWorkerMessage = "Tiến trình nền đang chạy bản cũ. Đóng các phiên đang mở rồi bấm Cập nhật tiến trình nền."
 
     func rpc(_ request: Request, socketPath: String = Paths.socket) async throws -> Reply {
-        try await Task.detached(priority: .userInitiated) { try LocalIPC.call(request, socketPath: socketPath) }.value
+        try await transport(request, socketPath)
     }
 
     private func ingest(_ reply: Reply) {
-        if rows != reply.rows { rows = reply.rows }
+        if let id = reply.workerID, let sequence = reply.sequence {
+            if workerID == id && sequence < lastSequence { return }
+            workerID = id
+            lastSequence = sequence
+        }
+        if reply.unchanged != true {
+            if rows != reply.rows { rows = reply.rows }
+            snapshot = reply.snapshot
+        }
+        if proxies != reply.proxies ?? [] { proxies = reply.proxies ?? [] }
+        if backups != reply.backups ?? [] { backups = reply.backups ?? [] }
+        if recovery != reply.recovery { recovery = reply.recovery }
         let avail = reply.antidetectAvailable ?? false
         if antidetectAvailable != avail { antidetectAvailable = avail }
         if antidetectName != reply.antidetectName { antidetectName = reply.antidetectName }
@@ -108,7 +142,10 @@ import Darwin
             guard let self else { return }
             while !Task.isCancelled {
                 do {
-                    let reply = try await rpc(Request(.list))
+                    var poll = Request(.list)
+                    poll.snapshot = snapshot
+                    let reply = try await rpc(poll)
+                    guard !Task.isCancelled else { return }
                     ingest(reply)
                     let isCurrent = reply.supportsHTTPProxy == true && reply.workerVersion == currentWorkerVersion
                     if outdatedWorker != !isCurrent { outdatedWorker = !isCurrent }
@@ -140,44 +177,84 @@ import Darwin
         }
     }
 
-    func run(_ action: Action, id: UUID) {
-        guard working.insert(id).inserted else { return }
-        Task {
-            defer { working.remove(id) }
-            do {
-                let reply = try await rpc(Request(action, id: id))
-                ingest(reply)
-                if let error = reply.error, !rows.contains(where: { $0.id == id && $0.message == error }) { alert = error }
-            } catch { alert = error.localizedDescription }
+    @discardableResult
+    func perform(_ request: Request) async throws -> Reply {
+        if outdatedWorker && request.action != .close { throw Problem(outdatedWorkerMessage) }
+        if [.save, .importProfiles].contains(request.action) {
+            var probe = Request(.list)
+            probe.snapshot = snapshot
+            let capabilities = try await rpc(probe)
+            guard capabilities.supportsHTTPProxy == true, capabilities.workerVersion == currentWorkerVersion else {
+                throw Problem(outdatedWorkerMessage)
+            }
         }
+        var req = request
+        req.snapshot = snapshot
+        let reply = try await rpc(req)
+        ingest(reply)
+        if let error = reply.error { throw Problem(error) }
+        return reply
+    }
+
+    private func execute(_ request: Request) async -> String? {
+        guard let id = request.id else { return "Thiếu mã profile." }
+        // A close supersedes an in-flight open/check. Its completion owns the busy state.
+        guard request.action == .close || operations[id] == nil else { return "Phiên đang xử lý." }
+        let ticket = UUID()
+        operations[id] = ticket
+        working.insert(id)
+        defer {
+            if operations[id] == ticket { operations[id] = nil; working.remove(id) }
+        }
+        do {
+            let reply = try await perform(request)
+            if let usage = reply.usage { usages[id] = usage }
+            if request.action == .delete { usages[id] = nil }
+            return nil
+        } catch { return operations[id] == ticket ? error.localizedDescription : nil }
+    }
+
+    func run(_ action: Action, id: UUID) {
+        Task { if let error = await execute(Request(action, id: id)) { alert = error } }
     }
 
     func delete(id: UUID, removeData: Bool) {
-        guard working.insert(id).inserted else { return }
+        Task { if let error = await execute(Request(.delete, id: id, removeData: removeData)) { alert = error } }
+    }
+
+    func batch(_ action: Action, rows selected: [Row]) {
+        guard batchProgress == nil, !selected.isEmpty else { return }
+        batchProgress = "0 / \(selected.count)"
         Task {
-            defer { working.remove(id) }
-            do {
-                let reply = try await rpc(Request(.delete, id: id, removeData: removeData))
-                ingest(reply)
-                if let error = reply.error { alert = error }
-            } catch { alert = error.localizedDescription }
+            var errors = [String]()
+            var done = 0
+            for offset in stride(from: 0, to: selected.count, by: 3) {
+                let slice = selected[offset..<min(offset + 3, selected.count)]
+                await withTaskGroup(of: String?.self) { group in
+                    for row in slice {
+                        group.addTask { @MainActor in
+                            if let message = await self.execute(Request(action, id: row.id)) { return "\(row.profile.name) — \(message)" }
+                            return nil
+                        }
+                    }
+                    for await failure in group {
+                        if let failure { errors.append(failure) }
+                        done += 1
+                        batchProgress = "\(done) / \(selected.count)"
+                    }
+                }
+            }
+            batchProgress = nil
+            alert = (["Hoàn tất \(done - errors.count)/\(done) profile."] + errors.prefix(10)).joined(separator: "\n")
         }
     }
 
-    private func requireCurrentWorker() async throws {
-        let capabilities = try await rpc(Request(.list))
-        guard capabilities.supportsHTTPProxy == true, capabilities.workerVersion == currentWorkerVersion else {
-            throw Problem(outdatedWorkerMessage)
-        }
-    }
-
-    func save(_ p: Profile, password: String?, openAfter: Bool) async throws {
-        try await requireCurrentWorker()
-        let result = try await rpc(Request(.save, profile: p, password: password))
-        if let error = result.error { throw Problem(error) }
-        ingest(result)
+    func save(_ p: Profile, password: String?, openAfter: Bool, isNew: Bool) async throws {
+        var req = Request(.save, profile: p, password: password)
+        req.isNew = isNew
+        try await perform(req)
         editor = nil
-        if openAfter { run(.open, id: p.id) }
+        if openAfter { run(.check, id: p.id) }
     }
 
     func exportToDisk() {
@@ -186,37 +263,67 @@ import Darwin
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "cen-browser-hub-profiles.json"
         panel.title = "Xuất sao lưu profile"
-        panel.message = "Tệp sao lưu chứa cài đặt profile, vân tay và proxy (không bao gồm mật khẩu)."
+        panel.message = "Bao gồm email đã nhập, cấu hình và proxy. Không bao gồm mật khẩu, lịch sử kết nối hay dữ liệu trình duyệt."
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let data = try ProfileBackup(profiles: rows.map(\.profile)).encoded()
-            try data.write(to: url, options: .atomic)
-        } catch {
-            alert = "Không xuất được tệp sao lưu: \(error.localizedDescription)"
+        let profiles = rows.map(\.profile)
+        Task {
+            do {
+                try await Task.detached { try ProfileBackup(profiles: profiles).encoded().write(to: url, options: .atomic) }.value
+            } catch { alert = "Không xuất được tệp sao lưu. \(error.localizedDescription)" }
         }
     }
 
     func importFromDisk() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.json]
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = recovery == nil ? [.json, .commaSeparatedText] : [.json]
         panel.title = "Nhập danh sách profile"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task {
             do {
-                let data = try Data(contentsOf: url)
-                let incoming = try ProfileBackup.decode(data)
-                try await requireCurrentWorker()
-                let reply = try await rpc(Request(.importProfiles, profiles: incoming))
-                if let error = reply.error { throw Problem(error) }
-                ingest(reply)
-                let count = reply.importedCount ?? incoming.count
-                alert = "Đã nhập \(count) profile. Trong phần Sửa profile, hãy chọn lại tệp .ovpn, trình duyệt riêng và nhập lại mật khẩu nếu cần."
-            } catch {
-                alert = "Không nhập được tệp cấu hình: \(error.localizedDescription)"
-            }
+                let profiles = try await Task.detached {
+                    let data = try Data(contentsOf: url, options: .mappedIfSafe)
+                    guard data.count <= LocalIPC.maxMessage else { throw Problem("Tệp vượt 128 MiB. Hãy chia nhỏ tệp nhập.") }
+                    return try url.pathExtension.lowercased() == "csv" ? ProfileCSV.decode(data) : ProfileBackup.decode(data)
+                }.value
+                guard !profiles.isEmpty else { throw Problem("Không có profile để nhập.") }
+                importing = ImportPlan(profiles: profiles, existing: rows)
+            } catch { alert = "Không đọc được tệp. \(error.localizedDescription)" }
         }
     }
+
+    func confirmImport(_ plan: ImportPlan, keepDownloads: Bool) {
+        Task {
+            do {
+                var req = Request(.importProfiles, profiles: plan.profiles)
+                req.keepDownloads = keepDownloads
+                let reply = try await perform(req)
+                alert = "Đã nhập \(reply.importedCount ?? 0) profile. Chọn lại tệp .ovpn, trình duyệt riêng và nhập lại mật khẩu nếu cần."
+            } catch { alert = error.localizedDescription }
+        }
+    }
+}
+
+struct ImportPlan: Identifiable {
+    let id = UUID()
+    let profiles: [Profile]
+    let changes: String
+    let customFolders: Int
+
+    init(profiles: [Profile], existing: [Row]) {
+        self.profiles = profiles
+        customFolders = profiles.filter { !$0.downloads.isEmpty }.count
+        var ids = Set(existing.map(\.id))
+        var ips = Set(existing.flatMap { [$0.profile.pinnedIP, $0.activeIP] })
+        var duplicates = 0, conflicts = 0
+        for p in profiles {
+            if !ids.insert(p.id).inserted { duplicates += 1 }
+            if !p.pinnedIP.isEmpty, !ips.insert(canonicalIP(p.pinnedIP) ?? p.pinnedIP).inserted { conflicts += 1 }
+        }
+        changes = "\(duplicates) ID trùng sẽ được cấp ID và Seed mới. \(conflicts) IP trùng sẽ được bỏ ghim. \(customFolders) thư mục tải xuống riêng. Cần chọn lại tệp VPN và nhập mật khẩu nếu có."
+    }
+}
+
+enum HubSheet: Identifiable {
+    case proxies, history(UUID), backups, group([UUID]), updates
+    var id: String { String(describing: self) }
 }

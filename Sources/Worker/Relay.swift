@@ -173,6 +173,7 @@ final class Relay {
     private var listener: NWListener?
     private var clients = [UUID: Flow]()
     private(set) var probeTransfers = 0
+    fileprivate(set) var probeProblem: String?
     private(set) var generation = 0
     private(set) var open = false
     private var verifiedUntil = ContinuousClock.now
@@ -181,10 +182,10 @@ final class Relay {
     var onFault: ((String) -> Void)?
     private var startup: CheckedContinuation<UInt16, Error>?
 
-    init(config: ProxyConfig, password: String?, recheckCooldown: TimeInterval = 45,
+    init(config: ProxyConfig, password: String?, recheckCooldown: TimeInterval = 45, vpnExecutable: URL? = nil,
          tlsOptions: @escaping () -> NWProtocolTLS.Options = Relay.tlsOptions) {
         if config.scheme == .openVPN {
-            vpn = OpenVPNGateway(config: config, password: password)
+            vpn = OpenVPNGateway(config: config, password: password, executable: vpnExecutable)
             httpEndpoint = nil
             auth = nil
         } else {
@@ -268,6 +269,7 @@ final class Relay {
         if waiting.count == 1 { onRecheck?() }
     }
     func resetProbe() {
+        probeProblem = nil
         for flow in Array(clients.values) where flow.isProbe { flow.finish() }
     }
     func recordProbe() { probeTransfers += 1 }
@@ -403,7 +405,7 @@ private final class Flow {
         do { try await SOCKSTunnel.connect(conn, to: request.host, port: request.port) }
         catch {
             if !ended {
-                timeout?.cancel()
+                if isProbe { relay.probeProblem = error.localizedDescription }
                 reject("502 VPN connection failed")
             }
             return

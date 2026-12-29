@@ -56,6 +56,8 @@ func required<T>(_ value: T?, file: StaticString = #fileID, line: Int = #line) t
                 return
             }
             try OpenVPNTests.configuration()
+            try await ManagementTests.run()
+            print("PASS proxy delimiters, CSV, legacy profile data, backups, history, cache and 1,000-profile IPC")
             try ProfileTests().testProductDirectoryAfterRename()
             try ProfileTests().testIPAndHostValidation()
             try ProfileTests().testProxySchemeCompatibility()

@@ -30,7 +30,8 @@ import Bridge
                             Task { @MainActor in
                                 let reply = await controller.handle(request)
                                 DispatchQueue.global().async {
-                                    try? LocalIPC.send(reply, fd: fd)
+                                    do { try LocalIPC.sendReply(reply, fd: fd, paged: request.supportsPages == true) }
+                                    catch { try? LocalIPC.send(Reply(error: error.localizedDescription), fd: fd) }
                                     Darwin.close(fd)
                                 }
                             }

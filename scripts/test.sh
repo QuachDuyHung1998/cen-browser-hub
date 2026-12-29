@@ -14,6 +14,11 @@ swiftc -g -parse-as-library -I "$products/Modules" -I "$products/Bridge.build" \
     Tests/CoreTests/*.swift Tests/WorkerTests/*.swift Tests/Runner.swift \
     -o "$products/CenBrowserHubChecks"
 "$products/CenBrowserHubChecks" "$@"
+swiftc -D DASHBOARD_CHECKS -parse-as-library -I "$products/Modules" -I "$products/Bridge.build" \
+    "$products"/Core.build/*.swift.o "$products"/Bridge.build/*.c.o \
+    Sources/Desktop/App.swift Sources/Desktop/Updates.swift Tests/DashboardChecks.swift \
+    -o "$products/DashboardChecks"
+"$products/DashboardChecks"
 
 /usr/bin/python3 Tests/check_probe.py
 /usr/bin/python3 Tests/check_http_upload.py "$products/CenBrowserHubChecks"

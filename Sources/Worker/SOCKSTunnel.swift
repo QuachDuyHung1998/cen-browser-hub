@@ -25,7 +25,14 @@ enum SOCKSTunnel {
         request.append(contentsOf: [UInt8(port >> 8), UInt8(port & 255)])
         try await send(request, on: connection)
         let reply = try await read(4, on: connection)
-        guard reply.starts(with: [5, 0, 0]) else { throw Problem("OpenVPN không kết nối được đến máy đích.") }
+        guard reply[0] == 5, reply[2] == 0 else { throw Problem("Phản hồi SOCKS của OpenVPN không hợp lệ.") }
+        switch reply[1] {
+        case 0: break
+        case 3: throw Problem("Đường hầm OpenVPN chưa sẵn sàng hoặc không có đường mạng tới đích (SOCKS 3).")
+        case 4: throw Problem("OpenVPN không tìm thấy hoặc không tới được máy đích (SOCKS 4). Kiểm tra DNS trong Sửa profile → Proxy → OpenVPN.")
+        case 5: throw Problem("Máy đích từ chối kết nối qua OpenVPN (SOCKS 5).")
+        default: throw Problem("OpenVPN không kết nối được đến máy đích (SOCKS \(reply[1])).")
+        }
         let addressLength: Int
         switch reply[3] {
         case 1: addressLength = 4
