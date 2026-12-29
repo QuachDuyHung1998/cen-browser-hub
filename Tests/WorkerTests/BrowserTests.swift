@@ -32,8 +32,10 @@ final class BrowserTests {
             let env = GeoCatalog.resolveEnvironment(for: p)
             let resolved = try ChromeLaunch.resolveBrowser(for: p)
             try expectEqual(resolved.isAntidetect, antidetect)
+            // --headless=new enables Blink's AutomationControlled flag unlike normal desktop windows; pair it in headless fixtures.
             let args = ["--headless=new", "--disable-blink-features=AutomationControlled", "--ignore-certificate-errors-spki-list=\(spki)"] +
-                ChromeLaunch.arguments(profile: p, dir: dir, port: port, isAntidetect: resolved.isAntidetect, environment: env)
+                ChromeLaunch.arguments(profile: p, dir: dir, port: port, isAntidetect: resolved.isAntidetect,
+                                       supportsDeviceMemory: resolved.supportsDeviceMemory, environment: env)
             let browser = try ChromePipe(binary: resolved.executablePath, arguments: args, timezone: env.timezone)
             if probeDirectory == nil { browsers[p.id] = browser }
             return (browser, resolved)
@@ -166,6 +168,20 @@ final class BrowserTests {
             _ = try await eval(a, "document.cookie='profile=A; max-age=3600'; document.cookie")
             let cookieB = try await eval(b, "document.cookie") as? String
             try expectFalse(cookieB?.contains("profile=A") ?? false)
+
+            // Verify live CDP Cookie export (JSON & Netscape) and import through Coordinator.
+            var exportJSONReq = Request(.exportCookies, id: a.id)
+            exportJSONReq.cookieFormat = .json
+            let exportedCookies = await c.handle(exportJSONReq)
+            try expectNil(exportedCookies.error)
+            try expect(exportedCookies.cookieText?.contains("\"profile\"") == true)
+            var importCookieReq = Request(.importCookies, id: b.id)
+            importCookieReq.cookieText = "# Netscape HTTP Cookie File\nweb.cen.invalid\tFALSE\t/\tTRUE\t0\tinjected\tfrom_hub\n"
+            let importedCookieReply = await c.handle(importCookieReq)
+            try expectNil(importedCookieReply.error)
+            try expectEqual(importedCookieReply.cookieCount, 1)
+            let cookieBAfterImport = try await eval(b, "document.cookie") as? String
+            try expect(cookieBAfterImport?.contains("injected=from_hub") == true)
             let startUpload = "window.transfer = fetch('/upload', {method:'POST',body:new Uint8Array(4194304)}).then(r => r.text()).catch(() => 'stopped'); true"
             _ = try await eval(a, startUpload.replacingOccurrences(of: "4194304", with: "16777216"))
             _ = try await eval(b, startUpload)

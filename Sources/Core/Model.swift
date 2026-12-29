@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-public let currentWorkerVersion = 13
+public let currentWorkerVersion = 15
 
 public struct Problem: LocalizedError {
     public let errorDescription: String?
@@ -22,7 +22,17 @@ public enum Phase: String, Sendable, Codable {
     }
 }
 
-public enum ProxyScheme: String, Sendable, Codable { case https, http, openVPN = "openvpn" }
+public enum ProxyScheme: String, Sendable, Codable, CaseIterable {
+    case https, http, socks5, openVPN = "openvpn"
+    public var title: String {
+        switch self {
+        case .http: return "HTTP"
+        case .https: return "HTTPS"
+        case .socks5: return "SOCKS5"
+        case .openVPN: return "OpenVPN"
+        }
+    }
+}
 
 public struct ProxyConfig: Sendable, Codable, Equatable {
     public var scheme = ProxyScheme.http
@@ -90,8 +100,8 @@ public struct ProxyConfig: Sendable, Codable, Equatable {
         guard !text.isEmpty else { throw Problem("Nhập chuỗi proxy cần điền.") }
         let lower = text.lowercased()
         let hasScheme = lower.range(of: #"^[a-z][a-z0-9+.-]*://"#, options: .regularExpression) != nil
-        if hasScheme && lower.hasPrefix("socks") {
-            throw Problem("Cen Browser Hub chỉ hỗ trợ giao thức proxy HTTP hoặc HTTPS (không hỗ trợ SOCKS).")
+        if hasScheme && (lower.hasPrefix("socks4://") || lower.hasPrefix("socks4a://")) {
+            throw Problem("Cen Browser Hub hỗ trợ giao thức HTTP, HTTPS và SOCKS5 (không hỗ trợ SOCKS4).")
         }
         var config = ProxyConfig()
         var password: String?
@@ -99,7 +109,12 @@ public struct ProxyConfig: Sendable, Codable, Equatable {
         // In host:port:user:password, everything after the third colon is literal.
         let colonForm = text.range(of: #"^(?:\[[^\]]+\]|[^:@]+):[0-9]+:[^:]*:"#, options: .regularExpression) != nil
         if hasScheme || (!colonForm && text.contains("@")) {
-            let normalized = hasScheme ? text : "http://\(text)"
+            var normalized = hasScheme ? text : "http://\(text)"
+            if lower.hasPrefix("socks5h://") {
+                normalized = "socks5://" + String(text.dropFirst("socks5h://".count))
+            } else if lower.hasPrefix("socks://") {
+                normalized = "socks5://" + String(text.dropFirst("socks://".count))
+            }
             guard let comp = URLComponents(string: normalized),
                   let rawScheme = comp.scheme?.lowercased(),
                   let parsedScheme = ProxyScheme(rawValue: rawScheme), parsedScheme != .openVPN,
@@ -107,7 +122,7 @@ public struct ProxyConfig: Sendable, Codable, Equatable {
                   let parsedPort = comp.port, (1...65535).contains(parsedPort),
                   comp.path.isEmpty || comp.path == "/",
                   comp.query == nil, comp.fragment == nil else {
-                throw Problem("Định dạng proxy không hợp lệ. Ví dụ: host:port:user:pass hoặc http://user:pass@host:port")
+                throw Problem("Định dạng proxy không hợp lệ. Ví dụ: host:port:user:pass, http://user:pass@host:port hoặc socks5://user:pass@host:port")
             }
             config.scheme = parsedScheme
             config.host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
@@ -166,6 +181,26 @@ public struct ProxyConfig: Sendable, Codable, Equatable {
         guard validHost else { throw Problem("Tên máy chủ hoặc IP của proxy không hợp lệ.") }
         return (config, password)
     }
+
+    public static func parseBatch(_ raw: String, defaultScheme: ProxyScheme = .http) throws -> [(config: ProxyConfig, password: String?)] {
+        var results = [(config: ProxyConfig, password: String?)]()
+        for (idx, rawLine) in raw.components(separatedBy: .newlines).enumerated() {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") { continue }
+            do {
+                let hasExplicitScheme = line.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*://"#, options: .regularExpression) != nil
+                var parsed = try parse(line)
+                if !hasExplicitScheme && defaultScheme != .openVPN {
+                    parsed.config.scheme = defaultScheme
+                }
+                results.append(parsed)
+            } catch {
+                throw Problem("Dòng \(idx + 1): \(error.localizedDescription)")
+            }
+        }
+        guard !results.isEmpty else { throw Problem("Không tìm thấy dòng proxy nào để nhập.") }
+        return results
+    }
 }
 
 public struct Profile: Sendable, Codable, Identifiable, Equatable {
@@ -181,6 +216,10 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
     public var proxy = ProxyConfig()
     public var fingerprint = FingerprintConfig()
     public var geo = GeoSnapshot()
+    public var ipMode = IPVerificationMode.strict
+    public var expectedCountry = ""
+    public var extensions = [String]()
+    public var deletedAt: Date?
     public var pinnedIP = ""
     public var lastIP = ""
     public var checkedAt: Date?
@@ -217,6 +256,10 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
         geo = try c.decodeIfPresent(GeoSnapshot.self, forKey: .geo) ?? GeoSnapshot()
         // Earlier workers merged data from different exit IPs into the same snapshot.
         if geo.sourceIP == nil { geo = GeoSnapshot() }
+        ipMode = try c.decodeIfPresent(IPVerificationMode.self, forKey: .ipMode) ?? .strict
+        expectedCountry = try c.decodeIfPresent(String.self, forKey: .expectedCountry) ?? ""
+        extensions = try c.decodeIfPresent([String].self, forKey: .extensions) ?? []
+        deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
         pinnedIP = try c.decodeIfPresent(String.self, forKey: .pinnedIP) ?? ""
         lastIP = try c.decodeIfPresent(String.self, forKey: .lastIP) ?? ""
         checkedAt = try c.decodeIfPresent(Date.self, forKey: .checkedAt)
@@ -236,6 +279,20 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
     public var tagList: [String] {
         tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
+    public static func cascadePosition(index: Int) -> (x: Int, y: Int) {
+        let slot = max(0, index) % 10
+        return (40 + slot * 34, 48 + slot * 28)
+    }
+
+    public static func makeInteractive(existingCount: Int) -> Profile {
+        var p = Profile()
+        p.proxy.remember = true
+        let pos = cascadePosition(index: existingCount)
+        p.x = pos.x
+        p.y = pos.y
+        return p
+    }
+
     public func duplicate() -> Profile {
         var copy = Profile()
         copy.name = "\(name) · bản sao"
@@ -245,8 +302,11 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
         copy.pages = pages
         copy.width = width
         copy.height = height
-        copy.x = x
-        copy.y = y
+        copy.x = x > 480 ? 40 : x + 34
+        copy.y = y > 360 ? 48 : y + 28
+        copy.ipMode = ipMode
+        copy.expectedCountry = expectedCountry
+        copy.extensions = extensions
         copy.fingerprint = fingerprint
         copy.fingerprint.seed = FingerprintConfig.randomSeed()
         return copy
@@ -301,6 +361,19 @@ public struct Profile: Sendable, Codable, Identifiable, Equatable {
         guard fingerprint.hardwareConcurrency == 0 || (2...64).contains(fingerprint.hardwareConcurrency) else {
             throw Problem("Số nhân CPU giả lập không hợp lệ.")
         }
+        guard fingerprint.deviceMemory == 0 || (2...128).contains(fingerprint.deviceMemory) else {
+            throw Problem("Dung lượng RAM giả lập không hợp lệ.")
+        }
+        expectedCountry = expectedCountry.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if !expectedCountry.isEmpty {
+            guard expectedCountry.range(of: #"^[A-Z]{2}$"#, options: .regularExpression) != nil else {
+                throw Problem("Mã quốc gia khóa IP cần gồm 2 chữ cái (ví dụ US, VN, JP).")
+            }
+        }
+        extensions = extensions.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard extensions.allSatisfy({ $0.hasPrefix("/") && !$0.utf8.contains(0) }) else {
+            throw Problem("Đường dẫn tiện ích mở rộng phải là đường dẫn tuyệt đối hợp lệ.")
+        }
         fingerprint.manualTimezone = fingerprint.manualTimezone.trimmingCharacters(in: .whitespacesAndNewlines)
         if !fingerprint.autoGeo && !fingerprint.manualTimezone.isEmpty {
             guard GeoCatalog.isValidTimezone(fingerprint.manualTimezone) else {
@@ -320,6 +393,8 @@ public struct ProfileBackup: Sendable, Codable {
             clean.proxy.remember = false
             clean.proxy.ovpnPath = ""
             clean.fingerprint.customBrowserPath = ""
+            clean.extensions = []
+            clean.deletedAt = nil
             clean.history = []
             return clean
         }
@@ -383,7 +458,15 @@ public struct Row: Sendable, Codable, Identifiable, Equatable {
 
 public enum Action: String, Sendable, Codable {
     case list, save, delete, importProfiles, open, check, pin, retry, close, shutdown
-    case restart, setGroup, favorite, clearHistory, diskUsage, clearCache, restore, saveProxy, removeProxy
+    case restart, setGroup, setTags, favorite, clearHistory, diskUsage, clearCache, restore, saveProxy, removeProxy
+    case trash, restoreTrash, deleteTrash, emptyTrash
+    case scanOrphans, cleanOrphan, recoverOrphan
+    case importProxies, checkProxy, assignProxy
+    case exportCookies, importCookies, clearCookies
+    case saveExtensions
+    case exportEncrypted, importEncrypted
+    case arrangeWindows, openDiagnostics
+    case configureAutomation
 }
 
 public struct Request: Sendable, Codable {
@@ -395,7 +478,18 @@ public struct Request: Sendable, Codable {
     public var removeData: Bool?
     public var ids: [UUID]?
     public var group: String?
+    public var tags: String?
     public var proxyEntry: ProxyEntry?
+    public var batchText: String?
+    public var defaultScheme: ProxyScheme?
+    public var cookieText: String?
+    public var cookieFormat: CookieExportFormat?
+    public var globalExtensions: [ExtensionEntry]?
+    public var encryptedData: Data?
+    public var includeSessions: Bool?
+    public var windowLayout: WindowLayout?
+    public var screenBounds: ScreenBounds?
+    public var automation: AutomationConfig?
     public var snapshot: UUID?
     public var keepDownloads: Bool?
     public var isNew: Bool?
@@ -412,6 +506,14 @@ public struct Reply: Sendable, Codable {
     public var antidetectAvailable: Bool?
     public var antidetectName: String?
     public var rows: [Row]
+    public var trashed: [Profile]?
+    public var orphans: [OrphanedDataInfo]?
+    public var proxyHealth: [UUID: ProxyHealth]?
+    public var cookieText: String?
+    public var cookieCount: Int?
+    public var globalExtensions: [ExtensionEntry]?
+    public var encryptedData: Data?
+    public var automationStatus: AutomationStatus?
     public var importedCount: Int?
     public var error: String?
     public var snapshot: UUID?

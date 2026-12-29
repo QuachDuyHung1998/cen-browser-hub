@@ -11,6 +11,7 @@ swiftc -g -parse-as-library -I "$products/Modules" -I "$products/Bridge.build" \
     "$products"/Core.build/*.swift.o "$products"/Bridge.build/*.c.o \
     Sources/Worker/Chrome.swift Sources/Worker/Relay.swift Sources/Worker/Storage.swift \
     Sources/Worker/Coordinator.swift Sources/Worker/OpenVPNGateway.swift Sources/Worker/SOCKSTunnel.swift \
+    Sources/Worker/AutomationServer.swift \
     Tests/CoreTests/*.swift Tests/WorkerTests/*.swift Tests/Runner.swift \
     -o "$products/CenBrowserHubChecks"
 "$products/CenBrowserHubChecks" "$@"

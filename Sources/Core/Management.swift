@@ -30,7 +30,22 @@ public struct BackupInfo: Sendable, Codable, Identifiable, Equatable {
 public struct ProxyEntry: Sendable, Codable, Equatable, Identifiable {
     public var id = UUID()
     public var config: ProxyConfig
-    public init(_ config: ProxyConfig) { self.config = config }
+    public var note = ""
+    public var hasSavedPassword = false
+
+    public init(_ config: ProxyConfig, note: String = "", hasSavedPassword: Bool = false) {
+        self.config = config
+        self.note = note
+        self.hasSavedPassword = hasSavedPassword
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        config = try c.decode(ProxyConfig.self, forKey: .config)
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        hasSavedPassword = try c.decodeIfPresent(Bool.self, forKey: .hasSavedPassword) ?? false
+    }
 }
 
 public extension ProxyConfig {

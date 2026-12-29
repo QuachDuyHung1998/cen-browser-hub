@@ -6,9 +6,11 @@
     <key>CFBundleName</key><string>Cen Browser Hub</string>
     <key>CFBundleIdentifier</key><string>vn.cenproxy.desktop</string>
     <key>CFBundleExecutable</key><string>CenBrowserHub</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>13</string>
-    <key>CFBundleShortVersionString</key><string>1.5.2</string>
+    <key>CFBundleVersion</key><string>15</string>
+    <key>CFBundleShortVersionString</key><string>1.6.0</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>

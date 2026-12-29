@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Core
 
 enum ManagementTests {
@@ -99,6 +100,208 @@ enum ManagementTests {
         try expectEqual(after.cache, 0)
 
         try await largeList(root: root)
+        try await newFeatureSuite(root: root)
+    }
+
+    @MainActor private static func newFeatureSuite(root: URL) async throws {
+        let work = root.appendingPathComponent("features")
+        try Paths.privateDirectory(work)
+        let db = try Storage(root: work)
+
+        // 1. Batch proxy import (memory mode), shared password fallback & bulk assign
+        let addedProxies = try db.importProxies("198.51.100.10:1080:socksuser:sockspw\n198.51.100.11:8080:httpuser:httppw",
+                                                defaultScheme: .socks5, rememberInKeychain: false)
+        try expectEqual(addedProxies, 2)
+        try expectEqual(db.proxies.count, 2)
+        try expect(db.proxies.allSatisfy(\.hasSavedPassword))
+
+        var p1 = Profile()
+        p1.name = "Rotating US"
+        p1.proxy = db.proxies[0].config
+        p1.ipMode = .rotating
+        p1.expectedCountry = "US"
+        // Saves cleanly without explicit password because the library already holds it
+        try db.save(p1, newPassword: nil, reserved: [:])
+        try expectEqual(try db.password(p1), "sockspw")
+
+        // 2. Rotating IP mode: allows IP rotation in locked country, blocks wrong country, does not collide
+        try db.record(for: p1, measured: "203.0.113.50", expected: "", pin: false,
+                      geo: GeoSnapshot(timezone: "America/New_York", countryCode: "US"), reserved: [:])
+        try db.record(for: p1, measured: "203.0.113.51", expected: "", pin: false,
+                      geo: GeoSnapshot(timezone: "America/Chicago", countryCode: "US"), reserved: [:])
+        try expectEqual(db.profiles.first?.lastIP, "203.0.113.51")
+        try expectThrows(try db.record(for: p1, measured: "203.0.113.99", expected: "", pin: false,
+                                       geo: GeoSnapshot(timezone: "Europe/Berlin", countryCode: "DE"), reserved: [:]))
+
+        // 3. Extension inspection & launch argument wiring
+        let extDir = work.appendingPathComponent("TestExtension")
+        try Paths.privateDirectory(extDir)
+        try Data(#"{"manifest_version":3,"name":"Cen Helper","version":"1.0.0"}"#.utf8)
+            .write(to: extDir.appendingPathComponent("manifest.json"))
+        let inspectedExt = ExtensionEntry.inspect(at: extDir.path)
+        try expect(inspectedExt.valid && inspectedExt.name == "Cen Helper")
+        try db.saveGlobalExtensions([inspectedExt])
+        let launchArgs = ChromeLaunch.arguments(profile: p1, dir: work, port: 8888, isAntidetect: true,
+                                                supportsDeviceMemory: true, globalExtensions: db.globalExtensions)
+        try expect(launchArgs.contains("--load-extension=\(extDir.resolvingSymlinksInPath().path)"))
+
+        // 4. Trash, Restore & Orphaned profile directory scanning/recovery
+        let coordinator = Coordinator(storage: db, root: work)
+        _ = try ChromeLaunch.prepare(p1, root: work, downloadsRoot: work)
+        try expectNil((await coordinator.handle(Request(.trash, id: p1.id))).error)
+        try expect(db.profiles.isEmpty && db.trashed.count == 1)
+        try expectNil((await coordinator.handle(Request(.restoreTrash, id: p1.id))).error)
+        try expect(db.profiles.count == 1 && db.trashed.isEmpty)
+
+        let orphanID = UUID()
+        let orphanDir = work.appendingPathComponent("Profiles/\(orphanID.uuidString)/Default")
+        try Paths.privateDirectory(orphanDir)
+        try Data("cookie-bytes".utf8).write(to: orphanDir.appendingPathComponent("Cookies"))
+        let scanned = await coordinator.handle(Request(.scanOrphans))
+        try expectEqual(scanned.orphans?.map(\.id), [orphanID])
+        try expectNil((await coordinator.handle(Request(.recoverOrphan, id: orphanID))).error)
+        try expectEqual(db.profiles.count, 2)
+        try expectNil((await coordinator.handle(Request(.delete, id: orphanID, removeData: true))).error)
+
+        // 5. Encrypted backup round-trip with session files
+        let archive = try db.exportEncrypted(passphrase: "vault-key-2026",
+                                             sessionFiles: ChromeLaunch.exportSessionFiles(for: p1.id, root: work).isEmpty
+                                                ? nil : [p1.id: ChromeLaunch.exportSessionFiles(for: p1.id, root: work)])
+        let destWork = root.appendingPathComponent("restored-encrypted")
+        let destDB = try Storage(root: destWork)
+        let importedEnc = try destDB.importEncrypted(archive, passphrase: "vault-key-2026", reserved: [:],
+                                                     keepDownloads: false, rememberInKeychain: false)
+        try expectEqual(importedEnc.count, 1)
+        try expectEqual(try destDB.password(try required(destDB.profiles.first)), "sockspw")
+
+        // 6. Local Automation REST API authentication & profile listing
+        let token = AutomationConfig.generateToken()
+        var autoReq = Request(.configureAutomation)
+        autoReq.automation = AutomationConfig(enabled: true, port: 45891, token: token)
+        let autoReply = await coordinator.handle(autoReq)
+        try expectNil(autoReply.error)
+        if let port = autoReply.automationStatus?.listeningPort {
+            let url = URL(string: "http://127.0.0.1:\(port)/api/v1/profiles")!
+            var unauth = URLRequest(url: url)
+            unauth.timeoutInterval = 4
+            let (_, r401) = try await URLSession.shared.data(for: unauth)
+            try expectEqual((r401 as? HTTPURLResponse)?.statusCode, 401)
+
+            var corsBlocked = URLRequest(url: url)
+            corsBlocked.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            corsBlocked.setValue("https://evil.example", forHTTPHeaderField: "Origin")
+            let (_, r403) = try await URLSession.shared.data(for: corsBlocked)
+            try expectEqual((r403 as? HTTPURLResponse)?.statusCode, 403)
+
+            var validReq = URLRequest(url: url)
+            validReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            let (body, r200) = try await URLSession.shared.data(for: validReq)
+            try expectEqual((r200 as? HTTPURLResponse)?.statusCode, 200)
+            let json = try required(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+            try expectEqual(json["ok"] as? Bool, true)
+        }
+        var disableAuto = Request(.configureAutomation)
+        disableAuto.automation = AutomationConfig(enabled: false, port: 45891, token: token)
+        _ = await coordinator.handle(disableAuto)
+
+        // 7. Live SOCKS5 RFC 1929 authentication & HTTP forwarding through Relay
+        try await verifySOCKS5Relay()
+    }
+
+    @MainActor private static func verifySOCKS5Relay() async throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let mockSOCKS = try NWListener(using: params)
+        mockSOCKS.newConnectionHandler = { conn in
+            conn.start(queue: .global())
+            conn.receive(minimumIncompleteLength: 2, maximumLength: 16) { greeting, _, _, _ in
+                guard let greeting, greeting.first == 5 else { conn.cancel(); return }
+                // Require RFC 1929 username/password method (0x02)
+                guard greeting.dropFirst(2).contains(2) else {
+                    conn.send(content: Data([5, 0xFF]), completion: .contentProcessed { _ in conn.cancel() })
+                    return
+                }
+                conn.send(content: Data([5, 2]), completion: .contentProcessed { _ in
+                    conn.receive(minimumIncompleteLength: 4, maximumLength: 128) { auth, _, _, _ in
+                        guard let auth, auth.first == 1 else { conn.cancel(); return }
+                        let uLen = Int(auth[1])
+                        let user = String(decoding: auth[2..<(2 + uLen)], as: UTF8.self)
+                        let pLen = Int(auth[2 + uLen])
+                        let pass = String(decoding: auth[(3 + uLen)..<(3 + uLen + pLen)], as: UTF8.self)
+                        guard user == "vip" && pass == "s3cret" else {
+                            conn.send(content: Data([1, 1]), completion: .contentProcessed { _ in conn.cancel() })
+                            return
+                        }
+                        conn.send(content: Data([1, 0]), completion: .contentProcessed { _ in
+                            conn.receive(minimumIncompleteLength: 7, maximumLength: 264) { req, _, _, _ in
+                                guard let req, req.count >= 7, req[0] == 5, req[1] == 1 else { conn.cancel(); return }
+                                conn.send(content: Data([5, 0, 0, 1, 127, 0, 0, 1, 0, 80]), completion: .contentProcessed { _ in
+                                    conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { httpReq, _, _, _ in
+                                        let text = String(decoding: httpReq ?? Data(), as: UTF8.self)
+                                        let payload = text.hasPrefix("GET /hello ") ? "socks5-ok" : "bad-origin-form"
+                                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: \(payload.utf8.count)\r\nConnection: close\r\n\r\n\(payload)"
+                                        conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                                    }
+                                })
+                            }
+                        })
+                    }
+                })
+            }
+        }
+        let socksPort: UInt16 = try await withCheckedThrowingContinuation { cont in
+            mockSOCKS.stateUpdateHandler = { [weak mockSOCKS] state in
+                MainActor.assumeIsolated {
+                    if case .ready = state, let p = mockSOCKS?.port?.rawValue {
+                        mockSOCKS?.stateUpdateHandler = nil
+                        cont.resume(returning: p)
+                    }
+                }
+            }
+            mockSOCKS.start(queue: .main)
+        }
+        defer { mockSOCKS.cancel() }
+
+        var goodCfg = ProxyConfig()
+        goodCfg.scheme = .socks5
+        goodCfg.host = "127.0.0.1"
+        goodCfg.port = Int(socksPort)
+        goodCfg.username = "vip"
+        let relay = Relay(config: goodCfg, password: "s3cret")
+        let relayPort = try await relay.start()
+        relay.allow()
+        defer { relay.stop() }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.connectionProxyDictionary = [
+            "HTTPEnable": 1,
+            "HTTPProxy": "127.0.0.1",
+            "HTTPPort": Int(relayPort)
+        ]
+        let session = URLSession(configuration: sessionCfg)
+        defer { session.invalidateAndCancel() }
+        let (data, response) = try await session.data(from: URL(string: "http://echo.cen.invalid/hello")!)
+        try expectEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        try expectEqual(String(decoding: data, as: UTF8.self), "socks5-ok")
+
+        // Wrong password triggers Relay fault immediately
+        var faulted = false
+        let badRelay = Relay(config: goodCfg, password: "wrong")
+        badRelay.onFault = { _ in faulted = true }
+        let badPort = try await badRelay.start()
+        badRelay.allow()
+        defer { badRelay.stop() }
+        let badSessionCfg = URLSessionConfiguration.ephemeral
+        badSessionCfg.timeoutIntervalForRequest = 3
+        badSessionCfg.connectionProxyDictionary = [
+            "HTTPEnable": 1,
+            "HTTPProxy": "127.0.0.1",
+            "HTTPPort": Int(badPort)
+        ]
+        let badSession = URLSession(configuration: badSessionCfg)
+        defer { badSession.invalidateAndCancel() }
+        _ = try? await badSession.data(from: URL(string: "http://echo.cen.invalid/hello")!)
+        try expect(faulted, "Relay must enter faulted state on SOCKS5 authentication failure")
     }
 
     @MainActor private static func largeList(root: URL) async throws {

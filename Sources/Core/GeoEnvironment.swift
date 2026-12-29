@@ -25,6 +25,7 @@ public enum PlatformKind: String, Sendable, Codable, CaseIterable {
 public struct FingerprintConfig: Sendable, Codable, Equatable {
     public static let supportedBrands = ["Chrome", "Edge", "Opera", "Vivaldi"]
     public static let coreChoices = [0, 4, 8, 10, 12, 16]
+    public static let memoryChoices = [0, 4, 8, 16, 32]
 
     public var browser = BrowserKind.auto
     public var customBrowserPath = ""
@@ -32,6 +33,8 @@ public struct FingerprintConfig: Sendable, Codable, Equatable {
     public var platform = PlatformKind.macos
     public var brand = "Chrome"
     public var hardwareConcurrency = 8
+    public var deviceMemory = 0
+    public var webrtcPolicy = WebRTCPolicy.disableNonProxiedUDP
     public var autoGeo = true
     public var manualTimezone = ""
     public var autoLanguage = true
@@ -47,6 +50,8 @@ public struct FingerprintConfig: Sendable, Codable, Equatable {
         platform = try c.decodeIfPresent(PlatformKind.self, forKey: .platform) ?? .macos
         brand = try c.decodeIfPresent(String.self, forKey: .brand) ?? "Chrome"
         hardwareConcurrency = try c.decodeIfPresent(Int.self, forKey: .hardwareConcurrency) ?? 8
+        deviceMemory = try c.decodeIfPresent(Int.self, forKey: .deviceMemory) ?? 0
+        webrtcPolicy = try c.decodeIfPresent(WebRTCPolicy.self, forKey: .webrtcPolicy) ?? .disableNonProxiedUDP
         autoGeo = try c.decodeIfPresent(Bool.self, forKey: .autoGeo) ?? true
         manualTimezone = try c.decodeIfPresent(String.self, forKey: .manualTimezone) ?? ""
         autoLanguage = try c.decodeIfPresent(Bool.self, forKey: .autoLanguage) ?? true

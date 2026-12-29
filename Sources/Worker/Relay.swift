@@ -160,6 +160,9 @@ final class Relay {
 
     private let httpEndpoint: NWEndpoint?
     let vpn: OpenVPNGateway?
+    let isSOCKS5: Bool
+    let proxyUsername: String
+    let proxyPassword: String?
     var upstreamEndpoint: NWEndpoint? {
         if let vpn {
             guard let port = vpn.readyPort else { return nil }
@@ -184,6 +187,9 @@ final class Relay {
 
     init(config: ProxyConfig, password: String?, recheckCooldown: TimeInterval = 45, vpnExecutable: URL? = nil,
          tlsOptions: @escaping () -> NWProtocolTLS.Options = Relay.tlsOptions) {
+        isSOCKS5 = config.scheme == .socks5
+        proxyUsername = config.username
+        proxyPassword = password
         if config.scheme == .openVPN {
             vpn = OpenVPNGateway(config: config, password: password, executable: vpnExecutable)
             httpEndpoint = nil
@@ -191,7 +197,7 @@ final class Relay {
         } else {
             vpn = nil
             httpEndpoint = .hostPort(host: NWEndpoint.Host(config.host), port: NWEndpoint.Port(rawValue: UInt16(config.port))!)
-            auth = config.username.isEmpty ? nil : Data("\(config.username):\(password ?? "")".utf8).base64EncodedString()
+            auth = (isSOCKS5 || config.username.isEmpty) ? nil : Data("\(config.username):\(password ?? "")".utf8).base64EncodedString()
         }
         self.recheckCooldown = recheckCooldown
         transport = {
@@ -253,6 +259,9 @@ final class Relay {
         verifiedUntil = .now + .seconds(recheckCooldown)
         releaseWaiting(true)
     }
+    func markNeedsRecheck() {
+        if open { verifiedUntil = .now }
+    }
     func holdNew() {
         open = false
         releaseWaiting(false)
@@ -295,6 +304,61 @@ final class Relay {
         listener?.cancel()
         listener = nil
     }
+
+    @MainActor static func probeProxy(config: ProxyConfig, password: String?,
+                                      tlsOptions: @escaping () -> NWProtocolTLS.Options = Relay.tlsOptions) async -> ProxyHealth {
+        let started = ContinuousClock.now
+        var faultReason: String?
+        let relay = Relay(config: config, password: password, recheckCooldown: 60, tlsOptions: tlsOptions)
+        relay.onFault = { reason in faultReason = reason }
+        defer { relay.stop() }
+        do {
+            let port = try await relay.start()
+            relay.allow()
+            let sessionCfg = URLSessionConfiguration.ephemeral
+            sessionCfg.timeoutIntervalForRequest = 8
+            sessionCfg.timeoutIntervalForResource = 10
+            sessionCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            sessionCfg.connectionProxyDictionary = [
+                "HTTPEnable": 1,
+                "HTTPProxy": "127.0.0.1",
+                "HTTPPort": Int(port),
+                "HTTPSEnable": 1,
+                "HTTPSProxy": "127.0.0.1",
+                "HTTPSPort": Int(port)
+            ]
+            let session = URLSession(configuration: sessionCfg)
+            defer { session.invalidateAndCancel() }
+            let probes = [defaultProbeEndpoints[0], defaultProbeEndpoints[1], defaultProbeEndpoints[4], defaultProbeEndpoints[5]]
+            var lastError = "Không nhận được phản hồi từ dịch vụ kiểm tra IP."
+            for ep in probes {
+                if let faultReason { return ProxyHealth(reachable: false, error: faultReason) }
+                let sep = ep.path.contains("?") ? "&" : "?"
+                guard let url = URL(string: "https://\(ep.host)\(ep.path)\(sep)check=\(UUID().uuidString)") else { continue }
+                let t0 = ContinuousClock.now
+                do {
+                    let (data, response) = try await session.data(from: url)
+                    guard (response as? HTTPURLResponse)?.statusCode == 200,
+                          let body = String(data: data, encoding: .utf8),
+                          let parsed = ProbeResult.parse(body, json: ep.json) else {
+                        lastError = faultReason ?? "Phản hồi kiểm tra IP từ \(ep.host) không hợp lệ."
+                        continue
+                    }
+                    let elapsed = t0.duration(to: ContinuousClock.now)
+                    let ms = max(1, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+                    return ProxyHealth(reachable: true, ip: parsed.ip, countryCode: parsed.geo.countryCode,
+                                       timezone: parsed.geo.timezone, latencyMs: ms)
+                } catch {
+                    lastError = faultReason ?? error.localizedDescription
+                }
+            }
+            let total = started.duration(to: ContinuousClock.now)
+            let ms = Int(total.components.seconds * 1000 + total.components.attoseconds / 1_000_000_000_000_000)
+            return ProxyHealth(reachable: false, latencyMs: ms, error: faultReason ?? lastError)
+        } catch {
+            return ProxyHealth(reachable: false, error: faultReason ?? error.localizedDescription)
+        }
+    }
 }
 
 private final class Flow {
@@ -307,6 +371,7 @@ private final class Flow {
     private var timeout: DispatchSourceTimer?
     private static let httpIdleSeconds = 30
     private var isTunnel = false
+    private var establishedTunnel = false
     private var initial = Data()
     private var recordedProbe = false
     private var reachedVPNGateway = false
@@ -363,7 +428,7 @@ private final class Flow {
         relay.remove(id)
     }
     private func connect(_ head: Data, _ extra: Data) {
-        guard let request = try? ProxyRequest(head, authorization: relay.auth, originForm: relay.vpn != nil) else { reject("400 Bad Request"); return }
+        guard let request = try? ProxyRequest(head, authorization: relay.auth, originForm: relay.vpn != nil || relay.isSOCKS5) else { reject("400 Bad Request"); return }
         isProbe = request.tunnel && Relay.probeHosts.contains(request.host) && request.port == 443
         relay.admit(probe: isProbe) { [weak self] accepted in
             guard let self, !ended else { return }
@@ -380,6 +445,9 @@ private final class Flow {
         let conn = NWConnection(to: endpoint, using: relay.transport())
         upstream = conn
         startTimeout(seconds: 15) { flow in
+            if flow.isProbe && flow.relay.probeProblem == nil {
+                flow.relay.probeProblem = "Kết nối qua proxy hết thời gian chờ."
+            }
             flow.upstreamFailed("Proxy không trả lời đúng hạn.")
         }
         conn.stateUpdateHandler = { [weak self] state in
@@ -388,7 +456,9 @@ private final class Flow {
             case .ready:
                 if relay.vpn != nil {
                     reachedVPNGateway = true
-                    Task { @MainActor in await self.openViaVPN(request, on: conn) }
+                    Task { @MainActor in await self.openViaSOCKS(request, on: conn, isVPN: true) }
+                } else if relay.isSOCKS5 {
+                    Task { @MainActor in await self.openViaSOCKS(request, on: conn, isVPN: false) }
                 } else { sendRequest(request, to: conn) }
             case .waiting(let error), .failed(let error):
                 if case .tls = error {
@@ -401,16 +471,31 @@ private final class Flow {
         }
         conn.start(queue: .main)
     }
-    @MainActor private func openViaVPN(_ request: ProxyRequest, on conn: NWConnection) async {
-        do { try await SOCKSTunnel.connect(conn, to: request.host, port: request.port) }
-        catch {
+    @MainActor private func openViaSOCKS(_ request: ProxyRequest, on conn: NWConnection, isVPN: Bool) async {
+        do {
+            try await SOCKSTunnel.connect(
+                conn,
+                to: request.host,
+                port: request.port,
+                username: isVPN ? "" : relay.proxyUsername,
+                password: isVPN ? nil : relay.proxyPassword,
+                label: isVPN ? "OpenVPN" : "Proxy SOCKS5"
+            )
+        } catch let authError as SOCKSTunnel.AuthenticationError {
+            if !ended {
+                if isProbe { relay.probeProblem = authError.localizedDescription }
+                relay.fault(authError.localizedDescription)
+            }
+            return
+        } catch {
             if !ended {
                 if isProbe { relay.probeProblem = error.localizedDescription }
-                reject("502 VPN connection failed")
+                reject(isVPN ? "502 VPN connection failed" : "502 SOCKS5 connection failed")
             }
             return
         }
         guard !ended, relay.open || isProbe else { finish(); return }
+        establishedTunnel = true
         if isTunnel { response(Data("HTTP/1.1 200 OK".utf8), Data()) }
         else { sendRequest(request, to: conn) }
     }
@@ -436,6 +521,7 @@ private final class Flow {
         if status == 407 && relay.vpn == nil { relay.fault("Proxy từ chối xác thực (407). Kiểm tra tài khoản, mật khẩu hoặc danh sách IP được phép."); return }
         if isTunnel && !(200..<300).contains(status) { reject("502 Upstream CONNECT Failed"); return }
         guard relay.open || isProbe else { finish(); return }
+        if isTunnel { establishedTunnel = true }
         let response = isTunnel ? Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8) : Relay.closingResponseHeader(head)
         client.send(content: response + extra, completion: .contentProcessed { [weak self] error in
             guard let self, !ended else { return }
@@ -483,9 +569,16 @@ private final class Flow {
         }
     }
     private func upstreamFailed(_ message: String) {
-        // After connecting to the local SOCKS listener, each stream has a different destination.
-        if reachedVPNGateway, relay.vpn?.readyPort != nil { finish() }
-        else { relay.fault(message) }
+        // After connecting to the local SOCKS listener or establishing a tunnel, an individual origin closing/resetting
+        // must not tear down sibling tabs. Schedule a background recheck on the next connection instead.
+        if reachedVPNGateway, relay.vpn?.readyPort != nil {
+            finish()
+        } else if establishedTunnel {
+            relay.markNeedsRecheck()
+            finish()
+        } else {
+            relay.fault(message)
+        }
     }
     func finish() {
         guard !ended else { return }

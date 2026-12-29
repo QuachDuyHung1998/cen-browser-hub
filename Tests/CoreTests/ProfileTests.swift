@@ -72,7 +72,23 @@ final class ProfileTests {
         try expect(noAuth.config.username.isEmpty)
         try expectNil(noAuth.password)
 
-        try expectThrows(try ProxyConfig.parse("socks5://127.0.0.1:1080"))
+        let socksAuth = try ProxyConfig.parse("socks5://user5:pass5@198.51.100.8:1080")
+        try expectEqual(socksAuth.config.scheme, .socks5)
+        try expectEqual(socksAuth.config.host, "198.51.100.8")
+        try expectEqual(socksAuth.config.port, 1080)
+        try expectEqual(socksAuth.config.username, "user5")
+        try expectEqual(socksAuth.password, "pass5")
+
+        let socksAlias = try ProxyConfig.parse("socks5h://127.0.0.1:9050")
+        try expectEqual(socksAlias.config.scheme, .socks5)
+        try expectEqual(socksAlias.config.port, 9050)
+
+        let batch = try ProxyConfig.parseBatch("# comment\n192.0.2.1:8080:u1:p1\nsocks5://u2:p2@192.0.2.2:1080\n", defaultScheme: .https)
+        try expectEqual(batch.count, 2)
+        try expectEqual(batch[0].config.scheme, .https)
+        try expectEqual(batch[1].config.scheme, .socks5)
+
+        try expectThrows(try ProxyConfig.parse("socks4://127.0.0.1:1080"))
         try expectThrows(try ProxyConfig.parse("bad-host-only"))
     }
 
@@ -150,5 +166,48 @@ final class ProfileTests {
         p.fingerprint.manualTimezone = "Europe/London"
         try p.validate()
         try expectEqual(GeoCatalog.resolveEnvironment(for: p).timezone, "Europe/London")
+
+        // Cookies (JSON & Netscape), Encrypted AES-256 Backup, IP Modes & Diagnostics HTML
+        let sampleCookies = [
+            BrowserCookie(name: "SID", value: "abc123", domain: ".youtube.com", path: "/", expires: 1_900_000_000, httpOnly: true, secure: true, sameSite: "Lax"),
+            BrowserCookie(name: "PREF", value: "tz=Asia.Ho_Chi_Minh", domain: "www.youtube.com", path: "/", expires: nil, httpOnly: false, secure: true)
+        ]
+        let jsonCookies = try CookieCodec.encodeJSON(sampleCookies)
+        let fromJSON = try CookieCodec.decode(jsonCookies)
+        try expectEqual(fromJSON.count, 2)
+        try expectEqual(fromJSON[0].name, "SID")
+        try expect(fromJSON[0].httpOnly && fromJSON[0].secure)
+        try expectNil(fromJSON[1].expires)
+
+        let netscapeCookies = CookieCodec.encodeNetscape(sampleCookies)
+        try expect(netscapeCookies.contains("#HttpOnly_.youtube.com"))
+        let fromNetscape = try CookieCodec.decode(netscapeCookies)
+        try expectEqual(fromNetscape.count, 2)
+        try expectEqual(fromNetscape[0].value, "abc123")
+        try expect(fromNetscape[0].httpOnly)
+
+        let payload = EncryptedBackupPayload(
+            profiles: [p],
+            profilePasswords: [p.id: "top-secret-pw"],
+            proxies: [ProxyEntry(p.proxy, note: "Main US", hasSavedPassword: true)],
+            proxyPasswords: [:],
+            globalExtensions: [],
+            sessionFiles: [p.id: ["Default/Cookies": Data("sqlite".utf8)]]
+        )
+        let sealed = try EncryptedBackup.seal(payload, passphrase: "correct-horse-battery")
+        try expectFalse(String(decoding: sealed, as: UTF8.self).contains("top-secret-pw"))
+        try expectThrows(try EncryptedBackup.open(sealed, passphrase: "wrong-password"))
+        let opened = try EncryptedBackup.open(sealed, passphrase: "correct-horse-battery")
+        try expectEqual(opened.profilePasswords[p.id], "top-secret-pw")
+        try expectEqual(opened.sessionFiles?[p.id]?["Default/Cookies"], Data("sqlite".utf8))
+
+        p.ipMode = .rotating
+        p.expectedCountry = "invalid"
+        try expectThrows(try p.validate())
+        p.expectedCountry = "us"
+        try p.validate()
+        try expectEqual(p.expectedCountry, "US")
+        let html = DiagnosticsHTML.render(profile: p, activeIP: "198.51.100.10", engineName: "Fingerprint Chromium")
+        try expect(html.contains("198.51.100.10") && html.contains("Fingerprint Chromium"))
     }
 }

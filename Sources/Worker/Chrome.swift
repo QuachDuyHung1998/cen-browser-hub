@@ -8,6 +8,14 @@ struct ResolvedBrowser: Sendable {
     let executablePath: String
     let displayName: String
     let isAntidetect: Bool
+    let supportsDeviceMemory: Bool
+
+    init(executablePath: String, displayName: String, isAntidetect: Bool, supportsDeviceMemory: Bool = false) {
+        self.executablePath = executablePath
+        self.displayName = displayName
+        self.isAntidetect = isAntidetect
+        self.supportsDeviceMemory = supportsDeviceMemory
+    }
 }
 
 @MainActor final class ChromePipe {
@@ -236,8 +244,6 @@ struct ResolvedBrowser: Sendable {
         }
     }
     private func installEnvironment(_ env: BrowserEnvironment, sessionId: String, targetType: String) async throws {
-        // Emulation methods on pages also apply to their in-process frames.
-        // Non-page targets support different subsets of the protocol.
         guard ["page", "iframe"].contains(targetType) else {
             if !env.timezone.isEmpty || configuredSessions[sessionId]?.timezone.isEmpty == false {
                 _ = try? await call("Emulation.setTimezoneOverride", ["timezoneId": env.timezone], session: sessionId, timeout: 3)
@@ -252,7 +258,6 @@ struct ResolvedBrowser: Sendable {
             do { try await call("Emulation.setTimezoneOverride", ["timezoneId": env.timezone], session: sessionId, timeout: 3) }
             catch let error as CommandError where error.message == "Timezone override is already in effect" &&
                 configuredSessions.values.contains(where: { $0.timezone == env.timezone }) {
-                // A same-process popup inherits the existing renderer override.
             }
         }
 
@@ -263,7 +268,6 @@ struct ResolvedBrowser: Sendable {
             do { try await call("Emulation.setLocaleOverride", ["locale": env.locale], session: sessionId, timeout: 3) }
             catch let error as CommandError where error.message == "Another locale override is already in effect" &&
                 configuredSessions.values.contains(where: { $0.locale == env.locale }) {
-                // The shared renderer already has this profile's locale.
             }
         }
 
@@ -282,6 +286,95 @@ struct ResolvedBrowser: Sendable {
     func activate() {
         NSRunningApplication(processIdentifier: pid)?.activate(options: [])
     }
+
+    func windowBounds() async -> (x: Int, y: Int, width: Int, height: Int)? {
+        guard !disconnected, let first = (try? await targets())?.first?["targetId"] as? String,
+              let win = try? await call("Browser.getWindowForTarget", ["targetId": first], timeout: 2),
+              let bounds = win["bounds"] as? Object,
+              let left = (bounds["left"] as? NSNumber)?.intValue,
+              let top = (bounds["top"] as? NSNumber)?.intValue,
+              let width = (bounds["width"] as? NSNumber)?.intValue,
+              let height = (bounds["height"] as? NSNumber)?.intValue,
+              (320...16000).contains(width), (240...16000).contains(height) else { return nil }
+        return (left, top, width, height)
+    }
+
+    func setWindowBounds(x: Int, y: Int, width: Int, height: Int, bringToFront: Bool = false) async {
+        guard !disconnected else { return }
+        var pages = (try? await targets()) ?? []
+        if pages.isEmpty, let id = try? await newTab("about:blank", background: false) {
+            pages = [["targetId": id]]
+        }
+        guard let target = pages.first?["targetId"] as? String,
+              let win = try? await call("Browser.getWindowForTarget", ["targetId": target], timeout: 3),
+              let windowID = win["windowId"] as? Int else { return }
+        if (win["bounds"] as? Object)?["windowState"] as? String != "normal" {
+            _ = try? await call("Browser.setWindowBounds", ["windowId": windowID, "bounds": ["windowState": "normal"]], timeout: 3)
+        }
+        _ = try? await call("Browser.setWindowBounds", [
+            "windowId": windowID,
+            "bounds": ["left": x, "top": y, "width": max(360, width), "height": max(280, height), "windowState": "normal"]
+        ], timeout: 3)
+        if bringToFront { activate() }
+    }
+
+    func getCookies() async throws -> [BrowserCookie] {
+        let res = try await call("Storage.getCookies", timeout: 8)
+        let list = res["cookies"] as? [Object] ?? []
+        return list.compactMap { item in
+            guard let name = item["name"] as? String, !name.isEmpty,
+                  let domain = item["domain"] as? String, !domain.isEmpty else { return nil }
+            let value = (item["value"] as? String) ?? ""
+            let path = (item["path"] as? String) ?? "/"
+            let httpOnly = (item["httpOnly"] as? Bool) ?? false
+            let secure = (item["secure"] as? Bool) ?? false
+            let isSession = (item["session"] as? Bool) == true
+            let rawExp = (item["expires"] as? NSNumber)?.doubleValue ?? -1
+            let expires: Double? = (!isSession && rawExp > 0) ? rawExp : nil
+            let sameSite = item["sameSite"] as? String
+            return BrowserCookie(name: name, value: value, domain: domain, path: path,
+                                 expires: expires, httpOnly: httpOnly, secure: secure, sameSite: sameSite)
+        }
+    }
+
+    func setCookies(_ cookies: [BrowserCookie]) async throws {
+        let payload: [Object] = cookies.map { c in
+            var obj: Object = [
+                "name": c.name,
+                "value": c.value,
+                "domain": c.domain,
+                "path": c.path.isEmpty ? "/" : c.path,
+                "httpOnly": c.httpOnly,
+                "secure": c.secure || c.sameSite == "None"
+            ]
+            if let exp = c.expires, exp > 0 { obj["expires"] = exp }
+            if let ss = c.sameSite, ["Strict", "Lax", "None"].contains(ss) { obj["sameSite"] = ss }
+            return obj
+        }
+        _ = try await call("Storage.setCookies", ["cookies": payload], timeout: 10)
+    }
+
+    func clearCookies() async throws {
+        do {
+            _ = try await call("Storage.clearCookies", timeout: 6)
+        } catch {
+            let target = try await newTab("about:blank", background: true)
+            defer { Task { @MainActor in _ = try? await self.call("Target.closeTarget", ["targetId": target], timeout: 3) } }
+            let s = try await session(for: target)
+            _ = try await call("Network.clearBrowserCookies", session: s, timeout: 6)
+        }
+    }
+
+    func openDiagnosticsTab(html: String) async throws {
+        let target = try await newTab("about:blank", background: false)
+        let s = try await session(for: target)
+        _ = try? await call("Page.enable", session: s, timeout: 4)
+        let tree = try await call("Page.getFrameTree", session: s, timeout: 4)
+        let frameID = ((tree["frameTree"] as? Object)?["frame"] as? Object)?["id"] as? String ?? target
+        try await call("Page.setDocumentContent", ["frameId": frameID, "html": html], session: s, timeout: 5)
+        try await focus(target)
+    }
+
     struct NavigationError: LocalizedError {
         let detail: String
         var errorDescription: String? { detail }
@@ -349,23 +442,27 @@ struct ResolvedBrowser: Sendable {
         }
         if let reason = nav["errorText"] as? String {
             if let problem = relay.probeProblem { throw Problem(problem) }
-            let route = relay.vpn == nil ? "proxy" : "OpenVPN"
+            let route = relay.vpn != nil ? "OpenVPN" : (relay.isSOCKS5 ? "SOCKS5" : "proxy")
             let code = reason.range(of: #"^net::ERR_[A-Z0-9_]{1,64}$"#, options: .regularExpression) != nil ? " (\(reason))" : ""
             throw Problem("Không truy cập được \(endpoint.host) qua \(route)\(code).")
         }
-        let script = "location.href === '\(url)' && document.readyState === 'complete' ? (document.querySelector('pre')?.textContent ?? document.body?.innerText ?? '').slice(0, 2048) : null"
+        let script = "location.href !== 'about:blank' && document.readyState === 'complete' ? (document.querySelector('pre')?.textContent ?? document.body?.innerText ?? '').slice(0, 2048) : null"
         let deadline = Date().addingTimeInterval(8)
+        var unparseableReads = 0
         while Date() < deadline {
             guard relay.generation == epoch else { throw Problem("Đường truyền proxy gặp sự cố trong lúc đo IP.") }
             let value = try await call("Runtime.evaluate", ["expression": script, "returnByValue": true], session: session)
             if let body = (value["result"] as? Object)?["value"] as? String {
-                guard let parsed = ProbeResult.parse(body, json: endpoint.json) else {
+                if let parsed = ProbeResult.parse(body, json: endpoint.json) {
+                    guard relay.probeTransfers > transfers else {
+                        throw Problem("Không xác nhận được tab đã đi qua cổng proxy của profile.")
+                    }
+                    return parsed
+                }
+                unparseableReads += 1
+                if unparseableReads >= 2 {
                     throw Problem("Dịch vụ đo IP trả về dữ liệu không hợp lệ.")
                 }
-                guard relay.probeTransfers > transfers else {
-                    throw Problem("Không xác nhận được tab đã đi qua cổng proxy của profile.")
-                }
-                return parsed
             }
             try await Task.sleep(nanoseconds: 100_000_000)
         }
@@ -374,14 +471,31 @@ struct ResolvedBrowser: Sendable {
 }
 
 enum ChromeLaunch {
-    static func arguments(profile: Profile, dir: URL, port: UInt16, isAntidetect: Bool = false, environment: BrowserEnvironment? = nil) -> [String] {
+    static func effectiveExtensions(profile: Profile, global: [ExtensionEntry]) -> [String] {
+        var seen = Set<String>()
+        var paths = [String]()
+        for entry in global where entry.enabled {
+            let checked = ExtensionEntry.inspect(at: entry.path, enabled: true)
+            if checked.valid && seen.insert(checked.path).inserted { paths.append(checked.path) }
+        }
+        for raw in profile.extensions {
+            let checked = ExtensionEntry.inspect(at: raw, enabled: true)
+            if checked.valid && seen.insert(checked.path).inserted { paths.append(checked.path) }
+        }
+        return paths
+    }
+
+    static func arguments(profile: Profile, dir: URL, port: UInt16, isAntidetect: Bool = false,
+                          supportsDeviceMemory: Bool = false, environment: BrowserEnvironment? = nil,
+                          globalExtensions: [ExtensionEntry] = []) -> [String] {
         let env = environment ?? GeoCatalog.resolveEnvironment(for: profile)
+        let webrtc = profile.fingerprint.webrtcPolicy
         var args = [
             "--user-data-dir=\(dir.path)",
             "--proxy-server=http://127.0.0.1:\(port)",
             "--proxy-bypass-list=<-loopback>",
             "--disable-quic",
-            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--force-webrtc-ip-handling-policy=\(webrtc.chromiumPolicy)",
             "--disable-sync",
             "--disable-background-mode",
             "--disable-background-networking",
@@ -400,10 +514,17 @@ enum ChromeLaunch {
             if profile.fingerprint.hardwareConcurrency > 0 {
                 args.append("--fingerprint-hardware-concurrency=\(profile.fingerprint.hardwareConcurrency)")
             }
+            if supportsDeviceMemory && profile.fingerprint.deviceMemory > 0 {
+                args.append("--fingerprint-device-memory=\(profile.fingerprint.deviceMemory)")
+            }
             if !env.timezone.isEmpty {
                 args.append("--timezone=\(env.timezone)")
             }
             args.append("--accept-lang=\(env.acceptLanguage)")
+        }
+        let extPaths = effectiveExtensions(profile: profile, global: globalExtensions)
+        if !extPaths.isEmpty {
+            args.append("--load-extension=\(extPaths.joined(separator: ","))")
         }
         args.append("about:blank")
         return args
@@ -419,24 +540,24 @@ enum ChromeLaunch {
     }
 
     // Dashboard polls every second. Reinspect a framework only after its file changes.
-    @MainActor private static var fingerprintSupport = [String: (inode: UInt64, size: UInt64, modified: Date, supported: Bool)]()
-    @MainActor private static func supportsFingerprint(_ framework: URL) -> Bool {
+    @MainActor private static var fingerprintSupport = [String: (inode: UInt64, size: UInt64, modified: Date, supported: Bool, deviceMemory: Bool)]()
+    @MainActor private static func inspectFrameworkSwitches(_ framework: URL) -> (supported: Bool, deviceMemory: Bool) {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: framework.path),
               let inode = attributes[.systemFileNumber] as? NSNumber,
               let size = attributes[.size] as? NSNumber,
-              let modified = attributes[.modificationDate] as? Date else { return false }
+              let modified = attributes[.modificationDate] as? Date else { return (false, false) }
         if let old = fingerprintSupport[framework.path], old.inode == inode.uint64Value,
-           old.size == size.uint64Value, old.modified == modified { return old.supported }
-        guard let binary = try? Data(contentsOf: framework, options: .alwaysMapped) else { return false }
+           old.size == size.uint64Value, old.modified == modified { return (old.supported, old.deviceMemory) }
+        guard let binary = try? Data(contentsOf: framework, options: .alwaysMapped) else { return (false, false) }
         let switches = ["fingerprint", "fingerprint-platform", "fingerprint-brand", "fingerprint-hardware-concurrency"]
         let supported = switches.allSatisfy { binary.range(of: Data(("\0" + $0 + "\0").utf8)) != nil }
-        fingerprintSupport[framework.path] = (inode.uint64Value, size.uint64Value, modified, supported)
-        return supported
+        let deviceMemory = supported && binary.range(of: Data("\0fingerprint-device-memory\0".utf8)) != nil
+        fingerprintSupport[framework.path] = (inode.uint64Value, size.uint64Value, modified, supported, deviceMemory)
+        return (supported, deviceMemory)
     }
 
     @MainActor private static func inspectCandidate(_ url: URL) -> ResolvedBrowser? {
         let selected = url.standardizedFileURL.resolvingSymlinksInPath()
-        // Accept an existing saved executable path only if it is the main executable of a browser bundle.
         let app = selected.pathExtension == "app" ? selected : selected.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         guard app.pathExtension == "app", let bundle = Bundle(url: app),
               let executable = bundle.executableURL?.resolvingSymlinksInPath(),
@@ -449,9 +570,10 @@ enum ChromeLaunch {
         let library = framework.appendingPathComponent(frameworkName).resolvingSymlinksInPath()
         guard FileManager.default.isExecutableFile(atPath: library.path),
               FileManager.default.fileExists(atPath: framework.appendingPathComponent("Resources/chrome_100_percent.pak").path) else { return nil }
-        let supported = bundle.bundleIdentifier != "com.google.Chrome" && supportsFingerprint(library)
+        let info = bundle.bundleIdentifier != "com.google.Chrome" ? inspectFrameworkSwitches(library) : (false, false)
         let title = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? name
-        return ResolvedBrowser(executablePath: executable.path, displayName: supported ? "\(title) (Antidetect)" : title, isAntidetect: supported)
+        return ResolvedBrowser(executablePath: executable.path, displayName: info.0 ? "\(title) (Antidetect)" : title,
+                               isAntidetect: info.0, supportsDeviceMemory: info.1)
     }
 
     @MainActor static func detectAntidetect() -> ResolvedBrowser? {
@@ -505,8 +627,117 @@ enum ChromeLaunch {
            let dash = target.lastIndex(of: "-"),
            let pid = Int32(target[target.index(after: dash)...]),
            cbh_is_chrome_process(pid) != 0 {
-            // Chrome owns stale-lock recovery. Never edit its preferences while it is running.
             throw Problem("Thư mục profile đang được trình duyệt sử dụng. Hãy đóng đúng phiên đó rồi thử lại.")
+        }
+    }
+
+    @MainActor static func offlineCookies(
+        for profile: Profile,
+        root: URL = Paths.root,
+        operation: @MainActor (ChromePipe) async throws -> [BrowserCookie]
+    ) async throws -> [BrowserCookie] {
+        let resolved = try resolveBrowser(for: profile)
+        let dir = try prepare(profile, root: root)
+        let env = GeoCatalog.resolveEnvironment(for: profile)
+        // Port 9 (discard) on loopback guarantees zero outbound traffic while Chromium accesses its cookie store.
+        let args = ["--headless=new"] + arguments(profile: profile, dir: dir, port: 9, isAntidetect: resolved.isAntidetect,
+                                                   supportsDeviceMemory: resolved.supportsDeviceMemory, environment: env)
+        let pipe = try ChromePipe(binary: resolved.executablePath, arguments: args, timezone: env.timezone)
+        do {
+            let result = try await operation(pipe)
+            await pipe.close()
+            for _ in 0..<100 where !pipe.exited { try await Task.sleep(nanoseconds: 40_000_000) }
+            return result
+        } catch {
+            await pipe.close()
+            for _ in 0..<100 where !pipe.exited { try? await Task.sleep(nanoseconds: 40_000_000) }
+            throw error
+        }
+    }
+
+    static func scanOrphans(knownIDs: Set<UUID>, root: URL = Paths.root) -> [OrphanedDataInfo] {
+        let fm = FileManager.default
+        let profilesDir = root.resolvingSymlinksInPath().appendingPathComponent("Profiles", isDirectory: true)
+        guard let entries = try? fm.contentsOfDirectory(at: profilesDir, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey], options: [.skipsHiddenFiles]) else {
+            return []
+        }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey]
+        var orphans = [OrphanedDataInfo]()
+        for entry in entries {
+            guard let id = UUID(uuidString: entry.lastPathComponent), !knownIDs.contains(id),
+                  let vals = try? entry.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey]),
+                  vals.isDirectory == true else { continue }
+            var size: Int64 = 0
+            if let enumerator = fm.enumerator(at: entry, includingPropertiesForKeys: Array(keys)) {
+                for case let url as URL in enumerator {
+                    guard let info = try? url.resourceValues(forKeys: keys), info.isRegularFile == true, info.isSymbolicLink != true else { continue }
+                    size += Int64(info.fileSize ?? 0)
+                }
+            }
+            orphans.append(OrphanedDataInfo(id: id, size: size, modifiedAt: vals.contentModificationDate ?? Date()))
+        }
+        return orphans.sorted { $0.modifiedAt > $1.modifiedAt }
+    }
+
+    static func exportSessionFiles(for id: UUID, root: URL = Paths.root) -> [String: Data] {
+        let fm = FileManager.default
+        let base = root.resolvingSymlinksInPath().appendingPathComponent("Profiles/\(id.uuidString)", isDirectory: true)
+        guard fm.fileExists(atPath: base.path) else { return [:] }
+        let singleFiles = [
+            "Default/Cookies",
+            "Default/Extension Cookies",
+            "Default/Preferences",
+            "Default/Secure Preferences",
+            "Local State"
+        ]
+        let directories = [
+            "Default/Local Storage/leveldb",
+            "Default/Session Storage"
+        ]
+        var result = [String: Data]()
+        var totalBytes = 0
+        let maxPerProfile = 24 * 1024 * 1024
+
+        for rel in singleFiles {
+            let url = base.appendingPathComponent(rel)
+            guard url.resolvingSymlinksInPath().path.hasPrefix(base.path + "/"),
+                  let data = try? Data(contentsOf: url),
+                  totalBytes + data.count <= maxPerProfile else { continue }
+            result[rel] = data
+            totalBytes += data.count
+        }
+        for dirRel in directories {
+            let dirURL = base.appendingPathComponent(dirRel, isDirectory: true)
+            guard let items = try? fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { continue }
+            for item in items {
+                guard let vals = try? item.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                      vals.isRegularFile == true, vals.isSymbolicLink != true,
+                      item.lastPathComponent != "LOCK",
+                      item.resolvingSymlinksInPath().path.hasPrefix(base.path + "/"),
+                      let data = try? Data(contentsOf: item),
+                      totalBytes + data.count <= maxPerProfile else { continue }
+                let rel = "\(dirRel)/\(item.lastPathComponent)"
+                result[rel] = data
+                totalBytes += data.count
+            }
+        }
+        return result
+    }
+
+    static func restoreSessionFiles(_ files: [String: Data], for id: UUID, root: URL = Paths.root) throws {
+        guard !files.isEmpty else { return }
+        let base = root.resolvingSymlinksInPath().appendingPathComponent("Profiles/\(id.uuidString)", isDirectory: true)
+        try requireIdle(base)
+        try Paths.privateDirectory(base.appendingPathComponent("Default", isDirectory: true))
+        for (rel, data) in files {
+            let components = rel.split(separator: "/").map(String.init)
+            guard !components.isEmpty, !rel.hasPrefix("/"),
+                  !components.contains(".."), !components.contains(".") else { continue }
+            let dest = base.appendingPathComponent(rel)
+            let parent = dest.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            guard parent.resolvingSymlinksInPath().path.hasPrefix(base.path) else { continue }
+            try data.write(to: dest, options: .atomic)
         }
     }
 
@@ -563,9 +794,14 @@ enum ChromeLaunch {
             obj[section] = group
         }
         let env = GeoCatalog.resolveEnvironment(for: p)
+        let webrtc = p.fingerprint.webrtcPolicy
         set("intl", "selected_languages", env.acceptLanguage)
         set("intl", "accept_languages", env.acceptLanguage)
-        set("webrtc", "ip_handling_policy", "disable_non_proxied_udp")
+        set("webrtc", "ip_handling_policy", webrtc.chromiumPolicy)
+        if webrtc == .disabled {
+            set("webrtc", "multiple_routes_enabled", false)
+            set("webrtc", "nonproxied_udp_enabled", false)
+        }
         set("dns_prefetching", "enabled", false)
         set("download", "default_directory", downloads.path)
         set("download", "prompt_for_download", false)
@@ -581,7 +817,6 @@ enum ChromeLaunch {
         do {
             try fm.removeItem(at: dir)
         } catch let error as CocoaError where [.fileNoSuchFile, .fileReadNoSuchFile].contains(error.code) {
-            // A previous attempt may already have removed the directory.
         }
         let defaultDownloads = Paths.productDirectory(in: downloadsRoot).appendingPathComponent(id.uuidString)
         if let items = try? fm.contentsOfDirectory(atPath: defaultDownloads.path), items.isEmpty {

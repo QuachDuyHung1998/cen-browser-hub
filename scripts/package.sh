@@ -11,6 +11,7 @@ case "$#:${1:-}" in
     *) echo "Usage: sh scripts/package.sh [--distribute]" >&2; exit 2 ;;
 esac
 sh scripts/prepare-ovpnlane.sh
+sh scripts/prepare-icon.sh
 sparkle=false
 if "$distribute" && [ -n "${CEN_UPDATE_FEED:-}${CEN_UPDATE_PUBLIC_KEY:-}" ]; then
     : "${CEN_UPDATE_PUBLIC_KEY:?Set the Sparkle public key}"
@@ -36,6 +37,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers"
 mkdir -p "$app/Contents/Resources/OvpnLane"
 install -m 755 .build/ovpnlane/ovpnlane "$app/Contents/Helpers/ovpnlane"
 install -m 644 .build/ovpnlane/LICENSE .build/ovpnlane/THIRD_PARTY.md .build/ovpnlane/THIRD_PARTY_LICENSES.txt "$app/Contents/Resources/OvpnLane/"
+install -m 644 .build/icon/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 install -m 755 "$products/CenBrowserHub" "$app/Contents/MacOS/CenBrowserHub"
 install -m 755 "$products/CenBrowserHubWorker" "$app/Contents/Helpers/CenBrowserHubWorker"
 install -m 644 scripts/Info.plist "$app/Contents/Info.plist"
